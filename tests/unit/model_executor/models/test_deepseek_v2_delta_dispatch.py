@@ -16,6 +16,7 @@ kernel bit for bit is checked on CUDA.
 from __future__ import annotations
 
 import ctypes
+import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -875,8 +876,15 @@ def _host_connector(nixl_routed, *, role_rank: int, max_tokens: int):
     )
     conn.agent = _HostAgent()
     conn.role_rank, conn.max_tokens = role_rank, max_tokens
+    conn.world_rank = role_rank
     conn._writes, conn._pending_combines, conn._notifs = {}, [], {}
     conn._active_write, conn._queued_writes = {}, {}
+    conn._lock, conn._sender, conn._sending, conn._send_error = (
+        threading.RLock(),
+        None,
+        {},
+        None,
+    )
     conn._peer_agents, conn._peer_regions = {}, {}
     return conn
 
@@ -1034,16 +1042,20 @@ def test_nixl_byte_counts_must_fit_the_row_formats(rows, nbytes, fits):
         ("full_bf16", 0, 1, 3),
     ],
 )
+@pytest.mark.parametrize("send", [False, True])
 def test_nixl_combine_bytes_reach_every_attention_rank(
-    monkeypatch, mode, stage, int8_layers, pos
+    monkeypatch, mode, stage, int8_layers, pos, send
 ):
     # The connector's own combine path with a host-memory NIXL stand-in: two
     # FFN ranks stage their compressed rows (send_ffn_output, _post_combine,
     # _write_spans) into two Attention ranks' result regions, which gather and
     # rebuild them (recv_ffn_output). Each Attention rank must get, in its
-    # dispatch order, exactly what every FFN rank compressed.
+    # dispatch order, exactly what every FFN rank compressed. With
+    # AFD_NIXL_SEND_THREAD the send thread posts the WRITEs.
     pytest.importorskip("nixl")
     from afd_plugin.connectors.gpu import nixl_routed
+
+    monkeypatch.setattr(nixl_routed, "_SEND_THREAD", send)
     from afd_plugin.connectors.gpu.routed import RoutedTransferState
     from afd_plugin.delta_dispatch import (
         AttentionDeltaState,
@@ -1131,6 +1143,8 @@ def test_nixl_combine_bytes_reach_every_attention_rank(
             partial, SimpleNamespace(states=RoutedTransferState(plan=plan, stream=None))
         )
         assert not conn._pending_combines
+        conn.flush_ffn_output()
+        assert not conn._sending and not conn._writes
         for peer, notif in conn.agent.posted:
             a = int(peer.split("-")[1])
             attn[a].agent.inbox.setdefault(f"ffn-{f}", []).append(notif)
@@ -1160,3 +1174,171 @@ def test_nixl_combine_bytes_reach_every_attention_rank(
                     states[a]._state[stage][f * tokens : (f + 1) * tokens],
                     delta._state[stage][a * max_tokens : a * max_tokens + tokens],
                 )
+
+
+def _dispatch_rows(nixl_routed, monkeypatch, mode, send, serial) -> tuple:
+    """Two Attention ranks dispatch two stages to two FFN ranks through the
+    connector's own ``send_attn_output`` (host-memory NIXL stand-in); returns
+    the FFN ranks' receive buffers and every notification each one got, in
+    order. With the send thread, its jobs only run once every stage has been
+    handed over (the lock is held meanwhile), so they see later stages. Every
+    FFN rank's region of each (stage, Attention rank) must hold that rank's
+    share of the stage: its rows in the plan's order (the routing columns
+    of the tokens, and the packed bytes and words of delta dispatch)."""
+    from afd_plugin.delta_dispatch import (
+        AttentionDeltaState,
+        CombineConfig,
+        DeltaDispatchConfig,
+    )
+
+    class _Event:
+        def __init__(self, blocking=False):
+            pass
+
+        def record(self, stream=None):
+            pass
+
+        def query(self):
+            return True
+
+    monkeypatch.setattr(nixl_routed, "_SEND_THREAD", send)
+    monkeypatch.setattr(nixl_routed, "_SERIAL_WRITES", serial)
+    monkeypatch.setattr(nixl_routed.torch.cuda, "Event", _Event)
+    monkeypatch.setattr(
+        nixl_routed.torch.cuda, "current_stream", lambda device=None: None
+    )
+    monkeypatch.setattr(nixl_routed, "dbo_switch_to_comm_sync", lambda: None)
+    monkeypatch.setattr(nixl_routed, "dbo_switch_to_compute", lambda: None)
+    num_ffn, num_attn, max_tokens, tokens, slots = 2, 2, 4, 3, 2
+    cfg = DeltaDispatchConfig(mode=mode) if mode else DeltaDispatchConfig()
+    hidden_bytes = cfg.max_row_bytes(HIDDEN) if cfg.enabled else HIDDEN * 2
+
+    def buffers(rows: int) -> list:
+        return [
+            torch.zeros(rows, hidden_bytes, dtype=torch.uint8)
+            if cfg.enabled
+            else torch.zeros(rows, HIDDEN, dtype=torch.bfloat16),
+            torch.zeros(rows, TOP_K, dtype=routed_connector._IDS_DTYPE),
+            torch.zeros(rows, TOP_K, dtype=routed_connector._WEIGHTS_DTYPE),
+            *([torch.zeros(rows, 1, dtype=torch.int32)] if cfg.enabled else []),
+        ]
+
+    received = [buffers(slots * num_attn * max_tokens) for _ in range(num_ffn)]
+    gen = torch.Generator().manual_seed(21)
+    conns = []
+    sent: dict[tuple[int, int], tuple] = {}
+    for a in range(num_attn):
+        conn = _host_connector(nixl_routed, role_rank=a, max_tokens=max_tokens)
+        conn.is_ffn, conn.device = False, torch.device("cpu")
+        conn.ffn_size, conn.attn_size, conn.num_slots = num_ffn, num_attn, slots
+        conn.delta_dispatch, conn.combine = cfg, CombineConfig()
+        conn.engine = P2pAll2AllEngine(
+            None,
+            num_ffn + a,
+            num_ffn + num_attn,
+            NUM_EXPERTS // num_ffn,
+            max_tokens,
+            "cpu",
+        )
+        conn._copy_router = conn._layer_owner = None
+        conn._copy_rank_of, conn._nixl_pending, conn._delta_pending = {}, {}, {}
+        conn._rows = buffers(slots * num_ffn * max_tokens)
+        conn._pack = [torch.zeros_like(t) for t in conn._rows]
+        conn._peer_agents = {f: f"ffn-{f}" for f in range(num_ffn)}
+        conn._peer_regions = {
+            f: [(t.data_ptr(), t.stride(0) * t.element_size()) for t in received[f]]
+            for f in range(num_ffn)
+        }
+        state = (
+            AttentionDeltaState(cfg, MOE_LAYERS, SCALE, num_ffn, max_tokens, HIDDEN)
+            if cfg.enabled
+            else None
+        )
+        with conn._lock:
+            for stage in range(slots):
+                x = torch.randn(tokens, HIDDEN, generator=gen).bfloat16()
+                ids = torch.stack(
+                    [
+                        torch.randperm(NUM_EXPERTS, generator=gen)[:TOP_K]
+                        for _ in range(tokens)
+                    ]
+                )
+                weights = torch.rand(tokens, TOP_K, generator=gen)
+                context = SimpleNamespace(
+                    metadata=SimpleNamespace(stage_idx=stage, layer_idx=MOE_LAYERS[0])
+                )
+                extra = (
+                    {"delta": state, "layer_idx": MOE_LAYERS[0], "h_prime": x}
+                    if cfg.enabled
+                    else {}
+                )
+                conn.send_attn_output(
+                    x, context, topk_ids=ids, topk_weights=weights, **extra
+                )
+                sent[a, stage] = (x, ids, weights)
+            if send:
+                # Nothing posted yet: the jobs wait for the lock.
+                assert not conn.agent.posted and sum(conn._sending.values()) == slots
+        conn._finish_writes()
+        assert not conn._sending and not conn._writes
+        assert sorted(conn._nixl_pending) == list(range(slots))
+        conns.append(conn)
+        block_rows = num_ffn * max_tokens
+        for stage in range(slots):
+            plan = conn._nixl_pending[stage]
+            x, ids, weights = sent[a, stage]
+            counts = plan.send_counts[:num_ffn]
+            if cfg.enabled:
+                state, packed, _ = conn._delta_pending[stage]
+                totals = state.ffn_bytes(packed, counts)
+                block = slice(stage * block_rows, (stage + 1) * block_rows)
+                send_bytes = conn._rows[0][block].view(-1)
+                words = conn._rows[3][block]
+            for f in range(num_ffn):
+                first, n = sum(counts[:f]), counts[f]
+                region = (stage * num_attn + a) * max_tokens
+                rows = plan.perm[first : first + n]
+                got = [t[region : region + n] for t in received[f]]
+                assert torch.equal(got[1], ids[rows].to(got[1].dtype))
+                assert torch.equal(got[2], weights[rows])
+                if cfg.enabled:
+                    start = sum(totals[:f])
+                    want = send_bytes[start : start + totals[f]]
+                    head = received[f][0][region:][:max_tokens].view(-1)
+                    assert torch.equal(head[: totals[f]], want)
+                    assert torch.equal(got[3], words[first : first + n])
+                else:
+                    assert torch.equal(got[0], x[rows])
+    notifs = {
+        f"ffn-{f}": [
+            (a, notif)
+            for a, conn in enumerate(conns)
+            for peer, notif in conn.agent.posted
+            if peer == f"ffn-{f}"
+        ]
+        for f in range(num_ffn)
+    }
+    return received, notifs
+
+
+@pytest.mark.parametrize("mode", [None, "delta_fp32"])
+@pytest.mark.parametrize("send,serial", [(False, True), (True, False), (True, True)])
+def test_nixl_dispatch_with_the_send_thread_lands_the_same_rows(
+    monkeypatch, mode, send, serial
+):
+    # The connector's own dispatch path: with the WRITEs posted by the send
+    # thread (after later stages were handed over) or one at a time per FFN
+    # rank, the FFN ranks' receive buffers and notifications are those of
+    # posting at once from the model thread.
+    pytest.importorskip("nixl")
+    from afd_plugin.connectors.gpu import nixl_routed
+
+    want_rows, want_notifs = _dispatch_rows(
+        nixl_routed, monkeypatch, mode, False, False
+    )
+    got_rows, got_notifs = _dispatch_rows(nixl_routed, monkeypatch, mode, send, serial)
+    assert any(t.any() for rows in want_rows for t in rows)
+    for want, got in zip(want_rows, got_rows, strict=True):
+        for w, g in zip(want, got, strict=True):
+            assert torch.equal(w, g)
+    assert got_notifs == want_notifs
