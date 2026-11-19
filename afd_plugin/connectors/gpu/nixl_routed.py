@@ -70,6 +70,8 @@ Every host wait is a polling loop that also drives the posted WRITEs to
 completion, because NIXL sends the notification of a WRITE only when its
 state is checked after it finished. ``AFD_NIXL_SERIAL_WRITES=1`` makes the
 same loops post the WRITEs to one peer one at a time (see the setting).
+``AFD_NIXL_SEND_THREAD=1`` posts the dispatch WRITEs (Attention) and the
+partial sums' WRITEs (FFN) from a send thread instead (see the setting).
 The NIXL agent runs NIXL's progress
 thread as well (NIXL's default), unless ``AFD_NIXL_PROGRESS_THREAD=0``: that
 thread polls the UCX worker with no pause and keeps a CPU busy even when
@@ -120,7 +122,9 @@ from __future__ import annotations
 import contextlib
 import faulthandler
 import os
+import queue
 import signal
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -198,6 +202,20 @@ _PROGRESS_THREAD = os.environ.get("AFD_NIXL_PROGRESS_THREAD", "1") != "0"
 # loops once that one is seen complete. Unset or 0: every WRITE is posted at
 # once (the behaviour before this setting).
 _SERIAL_WRITES = os.environ.get("AFD_NIXL_SERIAL_WRITES", "0") == "1"
+# AFD_NIXL_SEND_THREAD=1: post the dispatch WRITEs (Attention) and the partial
+# sums' WRITEs (FFN) from a send thread. The model thread records an event
+# after the rows are copied into the pinned send buffers and hands the WRITEs
+# over; the thread waits for the event (blocking sync, so it sleeps) and posts
+# them at once, in the order they came. Over TCP, transfer() copies the rows
+# into the socket on the calling thread and releases the GIL meanwhile, so the
+# model thread goes on with its kernels instead of waiting for the packing and
+# doing the copy. The agent and the WRITE bookkeeping are guarded by one lock.
+# While a job is pending, the polling loops let go of the GIL on every pass:
+# they never release it otherwise, so the thread would wait the switch
+# interval (5 ms) to get it back after the event and after transfer(). Unset
+# or 0: the model thread posts (the behaviour before this setting). The
+# aggregated engine's VLLM_P2P_NIXL_SEND_THREAD does the same.
+_SEND_THREAD = os.environ.get("AFD_NIXL_SEND_THREAD", "0") == "1"
 # States of a NIXL transfer (``transfer`` / ``check_xfer_state``).
 XFER_IN_FLIGHT = "PROC"
 XFER_DONE = "DONE"
@@ -275,6 +293,46 @@ class QueuedWrite:
     notif: bytes
 
 
+class _SendThread:
+    """``AFD_NIXL_SEND_THREAD``: posts the WRITEs handed over by
+    ``NixlRoutedAFDConnector._hand_over`` in the order they came."""
+
+    def __init__(self, connector: NixlRoutedAFDConnector) -> None:
+        self.connector = connector
+        self.jobs: queue.SimpleQueue[
+            tuple[int, torch.cuda.Event | None, Callable[[], None]]
+        ] = queue.SimpleQueue()
+        self.thread = threading.Thread(
+            target=self._run,
+            name=f"afd-nixl-send-{connector.world_rank}",
+            daemon=True,
+        )
+        self.thread.start()
+
+    def _run(self) -> None:
+        connector = self.connector
+        if connector.device.type == "cuda":
+            torch.cuda.set_device(connector.device)
+        while True:
+            slot, event, post = self.jobs.get()
+            try:
+                if event is not None:
+                    with _profile_range(f"afd_nixl.send_wait[{slot}]"):
+                        event.synchronize()
+                with (
+                    _profile_range(f"afd_nixl.send_post[{slot}]"),
+                    connector._lock,
+                ):
+                    post()
+            except BaseException as e:  # noqa: BLE001 - re-raised by the waits
+                connector._send_error = e
+            finally:
+                with connector._lock:
+                    connector._sending[slot] -= 1
+                    if not connector._sending[slot]:
+                        del connector._sending[slot]
+
+
 class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
     """``P2pNcclRoutedAFDConnector`` with the rows carried by NIXL WRITEs."""
 
@@ -339,6 +397,14 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         # peer -> the WRITEs waiting behind it, in the order they were issued.
         self._active_write: dict[int, Any] = {}
         self._queued_writes: dict[int, deque[QueuedWrite]] = {}
+        # Guards the agent and the WRITE bookkeeping (AFD_NIXL_SEND_THREAD
+        # posts from another thread). AFD_NIXL_SEND_THREAD: the thread
+        # (started on first use), slot -> jobs handed over and not yet run,
+        # and the error a job raised.
+        self._lock = threading.RLock()
+        self._sender: _SendThread | None = None
+        self._sending: dict[int, int] = {}
+        self._send_error: BaseException | None = None
         self._notifs: dict[str, list[bytes]] = {}
         # Attention: stage -> plan of the dispatch whose results are pending.
         self._nixl_pending: dict[int, P2pAll2AllPlan] = {}
@@ -488,7 +554,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         logger.info(
             "NIXL routed AFD connector ready: role=%s world_rank=%d peers=%s "
             "region_rows=%d slots=%d backend=%s progress_thread=%s "
-            "serial_writes=%s",
+            "serial_writes=%s send_thread=%s",
             self.afd_config.role,
             self.world_rank,
             list(self._peer_agents),
@@ -497,6 +563,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             NIXL_BACKEND,
             _PROGRESS_THREAD,
             _SERIAL_WRITES,
+            _SEND_THREAD,
         )
         if _DEBUG:
             # kill -USR1 <pid>: every thread's stack, the process keeps running.
@@ -620,9 +687,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         notif = write.notif.decode()
         _mark(f"afd_nixl.write_post[{write.slot}:{notif}:{write.peer}]")
         if state == XFER_FAILED:
-            raise RuntimeError(
-                f"NIXL WRITE to world rank {write.peer} failed to post"
-            )
+            raise RuntimeError(f"NIXL WRITE to world rank {write.peer} failed to post")
         self._writes.setdefault(write.slot, []).append(handle)
         # A WRITE that completed at the post has sent its notification already
         # (NIXL sends it there), so it holds nothing back.
@@ -655,6 +720,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         it was posted only once its state is checked, so every host wait
         calls this in its loop and the peers see the rows promptly.
         """
+        with self._lock:
+            self._service_writes_locked()
+
+    def _service_writes_locked(self) -> None:
         assert self.agent is not None
         # The staging copies are in stage order on one compute stream, so
         # the first unfinished one blocks the later ones as well.
@@ -690,34 +759,51 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         report = start + _DEBUG_WAIT_S
         while True:
             self._service_writes()
-            if done():
+            finished = done()
+            # After done(): a send thread job it saw finish has recorded its
+            # error by then.
+            if self._send_error is not None:
+                raise RuntimeError(
+                    "NIXL routed connector: the send thread failed"
+                ) from self._send_error
+            if finished:
                 if _DEBUG and time.monotonic() - start > _DEBUG_WAIT_S:
                     self._dbg_always(
                         "%s done after %.1f s", what, time.monotonic() - start
                     )
                 return
+            if self._sending:
+                # Let a send thread job take the GIL (see the setting).
+                time.sleep(0)
             if _DEBUG and time.monotonic() > report:
                 report += _DEBUG_WAIT_S
+                agent = self.agent
+                with self._lock:
+                    writes = (
+                        {
+                            slot: [
+                                XFER_QUEUED
+                                if isinstance(h, QueuedWrite)
+                                else agent.check_xfer_state(h)
+                                for h in hs
+                            ]
+                            for slot, hs in self._writes.items()
+                        }
+                        if agent is not None
+                        else {}
+                    )
+                    sending = dict(self._sending)
                 self._dbg_always(
                     "still waiting %s for %.1f s: writes=%s pending_combines=%s "
-                    "unconsumed_notifs=%s",
+                    "sending=%s unconsumed_notifs=%s",
                     what,
                     time.monotonic() - start,
-                    {
-                        slot: [
-                            XFER_QUEUED
-                            if isinstance(h, QueuedWrite)
-                            else self.agent.check_xfer_state(h)
-                            for h in hs
-                        ]
-                        for slot, hs in self._writes.items()
-                    }
-                    if self.agent is not None
-                    else {},
+                    writes,
                     [
                         (p.slot, p.notif, p.ready.query())
                         for p in self._pending_combines
                     ],
+                    sending,
                     {k: v for k, v in self._notifs.items() if v},
                 )
             if time.monotonic() > deadline:
@@ -729,27 +815,47 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._wait_until(event.query, what)
 
     def _finish_writes(self, slot: int | None = None) -> None:
-        """Wait until the WRITEs of ``slot`` (or of every slot) have completed."""
+        """Wait until the WRITEs of ``slot`` (or of every slot) have completed,
+        those still with the send thread included."""
 
         def done() -> bool:
-            if slot is None:
-                return not self._writes
-            return slot not in self._writes
+            with self._lock:
+                if slot is None:
+                    return not self._writes and not self._sending
+                return slot not in self._writes and slot not in self._sending
 
         self._wait_until(done, "WRITE")
 
+    def _hand_over(self, slot: int, post: Callable[[], None]) -> None:
+        """``AFD_NIXL_SEND_THREAD``: have the send thread run ``post`` once the
+        work queued so far on the current stream has run."""
+        event = None
+        if self.device.type == "cuda":
+            event = torch.cuda.Event(blocking=True)
+            event.record(torch.cuda.current_stream(self.device))
+        if self._sender is None:
+            self._sender = _SendThread(self)
+        with self._lock:
+            self._sending[slot] = self._sending.get(slot, 0) + 1
+        self._sender.jobs.put((slot, event, post))
+
+    def _collect_notifs(self) -> None:
+        """Move the notifications NIXL has received into ``_notifs``."""
+        assert self.agent is not None
+        with self._lock:
+            new = self.agent.get_new_notifs()
+        for name, notifs in new.items():
+            self._dbg("notifs from %s: %s", name, notifs)
+            for notif in notifs:
+                _mark(f"afd_nixl.notif_in[{notif.decode()}:{name}]")
+            self._notifs.setdefault(name, []).extend(notifs)
+
     def _wait_notifs(self, expected: dict[int, bytes]) -> None:
         """Wait for ``expected[peer]`` from every listed peer (world rank)."""
-        assert self.agent is not None
-        agent = self.agent
         missing = {self._peer_agents[peer]: notif for peer, notif in expected.items()}
 
         def done() -> bool:
-            for name, notifs in agent.get_new_notifs().items():
-                self._dbg("notifs from %s: %s", name, notifs)
-                for notif in notifs:
-                    _mark(f"afd_nixl.notif_in[{notif.decode()}:{name}]")
-                self._notifs.setdefault(name, []).extend(notifs)
+            self._collect_notifs()
             for name in [n for n in missing if missing[n] in self._notifs.get(n, [])]:
                 self._notifs[name].remove(missing.pop(name))
             return not missing
@@ -762,17 +868,11 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         """Wait for the notification ``<prefix><rows>[:<row bytes>]`` from every
         world rank of ``peers`` and return the row count and, for delta
         dispatch rows, the row size each one announced."""
-        assert self.agent is not None
-        agent = self.agent
         missing = {self._peer_agents[peer]: peer for peer in peers}
         counts: dict[int, tuple[int, int | None]] = {}
 
         def done() -> bool:
-            for name, notifs in agent.get_new_notifs().items():
-                self._dbg("notifs from %s: %s", name, notifs)
-                for notif in notifs:
-                    _mark(f"afd_nixl.notif_in[{notif.decode()}:{name}]")
-                self._notifs.setdefault(name, []).extend(notifs)
+            self._collect_notifs()
             for name in list(missing):
                 notifs = self._notifs.get(name, [])
                 for notif in notifs:
@@ -799,6 +899,21 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             offset += part.shape[0]
 
     # ------------------------------------------------- attention data path
+    def _post_packed(
+        self, stage: int, stream: torch.cuda.Stream, post: Callable[[], None]
+    ) -> None:
+        """Run ``post`` (the stage's WRITEs) once the packing queued on
+        ``stream`` has landed in the pinned send buffers: on the send thread
+        (``AFD_NIXL_SEND_THREAD``), else here after polling for it."""
+        if _SEND_THREAD:
+            self._hand_over(stage, post)
+            return
+        packed_done = torch.cuda.Event()
+        packed_done.record(stream)
+        self._wait_event(packed_done, "packing")
+        with self._lock:
+            post()
+
     def send_attn_output(
         self,
         hidden_states: torch.Tensor,
@@ -882,33 +997,34 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 if i == 1:
                     self._mask_copied_ids(packed, stage, plan, pending)
                 sent[:n].copy_(packed[:n], non_blocking=True)
-            packed_done = torch.cuda.Event()
-            packed_done.record(stream)
-            self._wait_event(packed_done, "packing")
             # (address, row bytes) of the first row of the stage's block.
             sources = [
                 (t.data_ptr(), t.stride(0) * t.element_size()) for t in send_rows
             ]
-            offset = 0
-            for ffn in range(self.ffn_size):
-                count = plan.send_counts[ffn]
-                # Every FFN rank hears from every Attention rank for every
-                # stage; the notification carries the row count.
-                notif = f"d{plan.seq}:{count}".encode()
-                if count:
-                    self._write(
-                        stage,
-                        ffn,
-                        [(addr + offset * rb, rb) for addr, rb in sources],
-                        self._region_row(stage, self.attn_size),
-                        count,
-                        notif,
-                    )
-                else:
-                    assert self.agent is not None
-                    self.agent.send_notif(self._peer_agents[ffn], notif)
-                    _mark(f"afd_nixl.write_post[{stage}:{notif.decode()}:{ffn}]")
-                offset += count
+
+            def post() -> None:
+                offset = 0
+                for ffn in range(self.ffn_size):
+                    count = plan.send_counts[ffn]
+                    # Every FFN rank hears from every Attention rank for every
+                    # stage; the notification carries the row count.
+                    notif = f"d{plan.seq}:{count}".encode()
+                    if count:
+                        self._write(
+                            stage,
+                            ffn,
+                            [(addr + offset * rb, rb) for addr, rb in sources],
+                            self._region_row(stage, self.attn_size),
+                            count,
+                            notif,
+                        )
+                    else:
+                        assert self.agent is not None
+                        self.agent.send_notif(self._peer_agents[ffn], notif)
+                        _mark(f"afd_nixl.write_post[{stage}:{notif.decode()}:{ffn}]")
+                    offset += count
+
+            self._post_packed(stage, stream, post)
         # Back to the compute stream: the shared experts run while the rows
         # are on the wire.
         dbo_switch_to_compute()
@@ -1006,34 +1122,36 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     self._mask_copied_ids(pack_rows[1], stage, plan, pending)
                 send_rows[i][:n].copy_(pack_rows[i][:n], non_blocking=True)
             send_rows[3][:n].copy_(pack_rows[3][:n], non_blocking=True)
-            packed_done = torch.cuda.Event()
-            packed_done.record(stream)
-            self._wait_event(packed_done, "packing")
-            row_offset = byte_offset = 0
-            for ffn in range(self.ffn_size):
-                count, nbytes = plan.send_counts[ffn], totals[ffn]
-                notif = f"d{plan.seq}:{count}:{nbytes}".encode()
-                if count:
-                    spans = [(send_bytes.data_ptr() + byte_offset, nbytes)] + [
-                        (
-                            t.data_ptr() + row_offset * t.stride(0) * t.element_size(),
-                            count * t.stride(0) * t.element_size(),
+
+            def post() -> None:
+                row_offset = byte_offset = 0
+                for ffn in range(self.ffn_size):
+                    count, nbytes = plan.send_counts[ffn], totals[ffn]
+                    notif = f"d{plan.seq}:{count}:{nbytes}".encode()
+                    if count:
+                        spans = [(send_bytes.data_ptr() + byte_offset, nbytes)] + [
+                            (
+                                t.data_ptr()
+                                + row_offset * t.stride(0) * t.element_size(),
+                                count * t.stride(0) * t.element_size(),
+                            )
+                            for t in send_rows[1:]
+                        ]
+                        self._write_spans(
+                            stage,
+                            ffn,
+                            spans,
+                            self._region_row(stage, self.attn_size),
+                            notif,
                         )
-                        for t in send_rows[1:]
-                    ]
-                    self._write_spans(
-                        stage,
-                        ffn,
-                        spans,
-                        self._region_row(stage, self.attn_size),
-                        notif,
-                    )
-                else:
-                    assert self.agent is not None
-                    self.agent.send_notif(self._peer_agents[ffn], notif)
-                    _mark(f"afd_nixl.write_post[{stage}:{notif.decode()}:{ffn}]")
-                row_offset += count
-                byte_offset += nbytes
+                    else:
+                        assert self.agent is not None
+                        self.agent.send_notif(self._peer_agents[ffn], notif)
+                        _mark(f"afd_nixl.write_post[{stage}:{notif.decode()}:{ffn}]")
+                    row_offset += count
+                    byte_offset += nbytes
+
+            self._post_packed(stage, stream, post)
         dbo_switch_to_compute()
         self._nixl_pending[stage] = plan
         self._delta_pending[stage] = (state, packed, n)
@@ -1302,7 +1420,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             while True:
                 head = self._pending_combines.pop(0)
                 self._wait_event(head.ready, "experts kernel")
-                self._post_combine(head)
+                with self._lock:
+                    self._post_combine(head)
                 if head is last:
                     break
         self._finish_writes(slot)
@@ -1372,15 +1491,18 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     )
                 )
             offset += count
-        self._pending_combines.append(
-            PendingCombineWrite(
-                slot=slot,
-                ready=ready,
-                shares=shares,
-                notif=f"c{plan.seq}".encode(),
-                packed=self.combine.enabled,
-            )
+        pending = PendingCombineWrite(
+            slot=slot,
+            ready=ready,
+            shares=shares,
+            notif=f"c{plan.seq}".encode(),
+            packed=self.combine.enabled,
         )
+        if _SEND_THREAD:
+            # The current stream is the one ``ready`` was recorded on.
+            self._hand_over(slot, lambda: self._post_combine(pending))
+        else:
+            self._pending_combines.append(pending)
         self._dbg(
             "F staged combine slot=%d seq=%d rows=%d", slot, plan.seq, plan.num_recv
         )
