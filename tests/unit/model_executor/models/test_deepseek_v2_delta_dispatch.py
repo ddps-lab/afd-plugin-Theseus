@@ -920,6 +920,44 @@ def test_nixl_spans_land_where_the_ffn_reads_them():
         assert torch.equal(words[first:][: meta.shape[0]], meta)
 
 
+def test_nixl_delta_pack_views_match_per_call_slicing():
+    """The stage's pack buffer views (sliced once, the bytes and words flat)
+    point at the same memory as slicing the buffers on every send, and the
+    row size range is the mode's smallest and largest row."""
+    pytest.importorskip("nixl")
+    from afd_plugin.connectors.gpu import nixl_routed
+    from afd_plugin.delta_dispatch import DeltaDispatchConfig
+
+    conn = _host_connector(nixl_routed, role_rank=0, max_tokens=8)
+    conn.ffn_size, slots = 2, 3
+    rows = slots * conn.ffn_size * conn.max_tokens
+    conn._pack = [
+        torch.zeros(rows, 4096, dtype=torch.uint8),
+        torch.zeros(rows, 6, dtype=torch.int32),
+        torch.zeros(rows, 6, dtype=torch.float32),
+        torch.zeros(rows, 1, dtype=torch.int32),
+    ]
+    block_rows = conn.ffn_size * conn.max_tokens
+    for stage in range(slots):
+        block = slice(stage * block_rows, (stage + 1) * block_rows)
+        views, flat_bytes, flat_words = conn._delta_pack_views(stage, block)
+        for got, want in zip(views, [t[block] for t in conn._pack], strict=True):
+            assert got.data_ptr() == want.data_ptr()
+            assert got.shape == want.shape and got.stride() == want.stride()
+        for flat, rows_view in ((flat_bytes, views[0]), (flat_words, views[3])):
+            assert flat.data_ptr() == rows_view.data_ptr()
+            assert flat.numel() == rows_view.numel() and flat.dim() == 1
+        assert conn._delta_pack_views(stage, block)[0] is views
+    conn.delta_dispatch = DeltaDispatchConfig(mode="delta_int3", first="int4")
+    conn.spec = SimpleNamespace(hidden_size=2048)
+    want = (
+        conn.delta_dispatch.min_row_bytes(2048),
+        conn.delta_dispatch.max_row_bytes(2048),
+    )
+    assert conn._delta_row_range() == want
+    assert conn._delta_row_range() is conn._delta_row_range()
+
+
 def test_nixl_dispatch_notification_carries_the_byte_count():
     pytest.importorskip("nixl")
     from afd_plugin.connectors.gpu import nixl_routed

@@ -914,6 +914,32 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         dbo_switch_to_compute()
         self._nixl_pending[stage] = plan
 
+    def _delta_pack_views(
+        self, stage: int, block: slice
+    ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor]:
+        """The stage's block of the pack buffers, and its bytes and words
+        flat, sliced once per stage (the aggregated engine's ``delta_packs``).
+        Built on first use, so connectors set up without ``__init__`` in the
+        tests have it as well."""
+        views = self.__dict__.setdefault("_pack_views", {})
+        got = views.get(stage)
+        if got is None:
+            rows = [t[block] for t in self._pack]
+            got = views[stage] = (rows, rows[0].view(-1), rows[3].view(-1))
+        return got
+
+    def _delta_row_range(self) -> tuple[int, int]:
+        """The smallest and largest row of the delta dispatch mode, worked
+        out once (the aggregated prepare/finalize's ``row_bytes``)."""
+        got = self.__dict__.get("_row_range")
+        if got is None:
+            hidden = self.spec.hidden_size
+            got = self.__dict__["_row_range"] = (
+                self.delta_dispatch.min_row_bytes(hidden),
+                self.delta_dispatch.max_row_bytes(hidden),
+            )
+        return got
+
     def _send_attn_delta(
         self,
         hidden_states: torch.Tensor,
@@ -965,16 +991,14 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         block_rows = self.ffn_size * self.max_tokens
         block = slice(stage * block_rows, (stage + 1) * block_rows)
         send_rows = [t[block] for t in self._rows]
-        pack_rows = [t[block] for t in self._pack]
-        send_bytes, pack_bytes = send_rows[0].view(-1), pack_rows[0].view(-1)
+        pack_rows, pack_bytes, pack_words = self._delta_pack_views(stage, block)
+        send_bytes = send_rows[0].view(-1)
         n, total = plan.num_send, sum(totals)
         with _profile_range(f"afd_nixl.dispatch_write[{stage}]"):
             # Rows (and their words) packed destination-major in one kernel
             # into the GPU pack buffers, the routing columns as in the plain
             # path, then everything copied into the pinned send buffers.
-            state.encode(
-                packed, src, n, pack_bytes, pack_rows[3].view(-1), self.role_rank
-            )
+            state.encode(packed, src, n, pack_bytes, pack_words, self.role_rank)
             send_bytes[:total].copy_(pack_bytes[:total], non_blocking=True)
             for i, column in ((1, ids), (2, weights)):
                 torch.index_select(column, 0, plan.perm, out=pack_rows[i][:n])
@@ -1152,8 +1176,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         if delta:
             # The rows' sizes lie between the mode's smallest and largest
             # format (a host check, no GPU sync).
-            low = self.delta_dispatch.min_row_bytes(self.spec.hidden_size)
-            high = self.delta_dispatch.max_row_bytes(self.spec.hidden_size)
+            low, high = self._delta_row_range()
             for count, nbytes in zip(attn_counts, attn_bytes, strict=True):
                 assert nbytes is not None
                 if not count * low <= nbytes <= count * high:
