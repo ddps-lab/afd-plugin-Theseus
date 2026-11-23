@@ -216,6 +216,23 @@ _SERIAL_WRITES = os.environ.get("AFD_NIXL_SERIAL_WRITES", "0") == "1"
 # or 0: the model thread posts (the behaviour before this setting). The
 # aggregated engine's VLLM_P2P_NIXL_SEND_THREAD does the same.
 _SEND_THREAD = os.environ.get("AFD_NIXL_SEND_THREAD", "0") == "1"
+# AFD_NIXL_HOST_GATHER=0: the FFN copies every Attention rank's share of every
+# receive region to the GPU with a copy of its own (the behaviour before this
+# setting: regions x Attention ranks copies per stage). Unset or 1: when the
+# shares of a region are small, they are joined in a pinned host block first
+# and go to the GPU in one copy. What a copy call costs on the host does not
+# depend on its size, so joining pays as long as the host copy of the bytes
+# is cheaper than the calls it saves. A join costs about what
+# _HOST_GATHER_JOIN_COPIES copy calls cost, plus the host copy of the bytes:
+# shares are joined when there are more of them than that and they hold at
+# most _HOST_GATHER_BYTES_PER_COPY bytes per call saved beyond it (decided per
+# region and stage from the sizes that came with the notifications, so the
+# same code serves any number of ranks and any row size; few or large shares
+# keep their direct copies). Same bytes on the GPU either way. The aggregated
+# engine's VLLM_P2P_NIXL_HOST_GATHER does the same.
+_HOST_GATHER = os.environ.get("AFD_NIXL_HOST_GATHER", "1") != "0"
+_HOST_GATHER_BYTES_PER_COPY = 64 * 1024
+_HOST_GATHER_JOIN_COPIES = 3
 # States of a NIXL transfer (``transfer`` / ``check_xfer_state``).
 XFER_IN_FLIGHT = "PROC"
 XFER_DONE = "DONE"
@@ -291,6 +308,24 @@ class QueuedWrite:
     src: list[tuple[int, int, int]]
     dst: list[tuple[int, int, int]]
     notif: bytes
+
+
+class _HostStaging:
+    """A pinned host block in which the shares of several peers are joined
+    before one copy to the GPU. ``unit`` is the size in bytes of one entry
+    of the block's first dimension (a row, or a byte of a flat block), and
+    ``copied`` the event recorded after the last copy out of the block: the
+    block is not written again before that copy has run."""
+
+    __slots__ = ("block", "unit", "copied")
+
+    def __init__(self, block: torch.Tensor) -> None:
+        self.block = block
+        self.unit = block[0].numel() * block.element_size()
+        self.copied: torch.cuda.Event | None = None
+
+    def free(self) -> bool:
+        return self.copied is None or self.copied.query()
 
 
 class _SendThread:
@@ -422,6 +457,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         # FFN, fixed-size experts launch: per slot, the buffers the received
         # rows are gathered into (empty when the launch is off).
         self._fixed_received: list[list[torch.Tensor]] = []
+        # FFN: every Attention rank's share of each receive region, per stage
+        # (cut once), and the host blocks small shares are joined in.
+        self._recv_shares: list[list[list[torch.Tensor]]] = []
+        self._recv_staging: list[list[_HostStaging | None]] = []
 
     # ---------------------------------------------------------------- debug
     def _dbg(self, fmt: str, *args: Any) -> None:
@@ -510,6 +549,29 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 ]
                 for _ in range(self.num_slots)
             ]
+        if self.is_ffn:
+            # Delta dispatch: the rows region holds each rank's rows packed at
+            # their own sizes, so its shares are cut as bytes.
+            self._recv_shares = [
+                [
+                    [
+                        (share.view(-1) if i == 0 and delta.enabled else share)
+                        for share in (
+                            region[(stage * peers + attn) * self.max_tokens :][
+                                : self.max_tokens
+                            ]
+                            for attn in range(peers)
+                        )
+                    ]
+                    for i, region in enumerate(self._rows)
+                ]
+                for stage in range(self.num_slots)
+            ]
+            if _HOST_GATHER:
+                self._recv_staging = [
+                    [self._host_staging(shares[0], peers, pin) for shares in regions]
+                    for regions in self._recv_shares
+                ]
         self.agent = nixl_agent(
             _agent_name(self.world_rank),
             nixl_agent_config(
@@ -554,7 +616,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         logger.info(
             "NIXL routed AFD connector ready: role=%s world_rank=%d peers=%s "
             "region_rows=%d slots=%d backend=%s progress_thread=%s "
-            "serial_writes=%s send_thread=%s",
+            "serial_writes=%s send_thread=%s host_gather=%s",
             self.afd_config.role,
             self.world_rank,
             list(self._peer_agents),
@@ -564,6 +626,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             _PROGRESS_THREAD,
             _SERIAL_WRITES,
             _SEND_THREAD,
+            _HOST_GATHER,
         )
         if _DEBUG:
             # kill -USR1 <pid>: every thread's stack, the process keeps running.
@@ -899,6 +962,68 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             offset += part.shape[0]
 
     # ------------------------------------------------- attention data path
+    @staticmethod
+    def _host_staging(
+        share: torch.Tensor, peers: int, pin: bool
+    ) -> _HostStaging | None:
+        """The host block for the shares shaped like ``share`` of ``peers``
+        peers: as many entries as joining can ever pay for (None if none)."""
+        unit = share[0].numel() * share.element_size()
+        entries = min(
+            share.shape[0] * peers,
+            _HOST_GATHER_BYTES_PER_COPY * (peers - _HOST_GATHER_JOIN_COPIES) // unit,
+        )
+        if entries <= 0:
+            return None
+        return _HostStaging(
+            torch.empty(
+                (entries, *share.shape[1:]),
+                dtype=share.dtype,
+                device="cpu",
+                pin_memory=pin,
+            )
+        )
+
+    def _gather_shares(
+        self,
+        shares: list[torch.Tensor],
+        sizes: list[int],
+        out: torch.Tensor,
+        staging: _HostStaging | None,
+    ) -> None:
+        """Copy the first ``sizes[p]`` entries (rows, or bytes of a flat
+        share) of every peer's share one after another into the head of
+        ``out`` on the current stream, asynchronously like a kernel.
+
+        With ``staging``, more than ``_HOST_GATHER_JOIN_COPIES`` shares that
+        are small enough (``_HOST_GATHER_BYTES_PER_COPY`` per copy call saved
+        beyond those) are joined in the host block first and take one copy; a
+        block whose previous copy has not run yet is left alone and the shares
+        go one by one, as without ``staging``."""
+        live = [(share, n) for share, n in zip(shares, sizes, strict=True) if n]
+        if not live:
+            return
+        saved = len(live) - _HOST_GATHER_JOIN_COPIES
+        if staging is not None and saved > 0:
+            total = sum(n for _, n in live)
+            if (
+                total * staging.unit <= _HOST_GATHER_BYTES_PER_COPY * saved
+                and total <= staging.block.shape[0]
+                and staging.free()
+            ):
+                host = staging.block.narrow(0, 0, total)
+                torch.cat([share.narrow(0, 0, n) for share, n in live], out=host)
+                out.narrow(0, 0, total).copy_(host, non_blocking=True)
+                if out.is_cuda:
+                    if staging.copied is None:
+                        staging.copied = torch.cuda.Event()
+                    staging.copied.record(torch.cuda.current_stream(out.device))
+                return
+        offset = 0
+        for share, n in live:
+            out.narrow(0, offset, n).copy_(share.narrow(0, 0, n), non_blocking=True)
+            offset += n
+
     def _post_packed(
         self, stage: int, stream: torch.cuda.Stream, post: Callable[[], None]
     ) -> None:
@@ -1312,35 +1437,27 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         # fits. The buffer is free once the experts of its previous use are
         # done (``_slot_consumed``).
         fixed = bool(self._fixed_received)
-        rows_per_region = self.max_tokens
         received: list[torch.Tensor] = []
         with torch.cuda.stream(stream):
             consumed = self._slot_consumed.get(stage)
             if consumed is not None:
                 stream.wait_event(consumed)
-            for i, region in enumerate(self._rows):
+            for i, shares in enumerate(self._recv_shares[stage]):
+                region = self._rows[i]
+                staging = self._recv_staging[stage][i] if self._recv_staging else None
                 if i == 0 and delta:
                     # Each Attention rank's rows are packed at the head of its
                     # region, at their own sizes.
-                    total = sum(int(nbytes or 0) for nbytes in attn_bytes)
-                    parts = [
-                        region[(stage * self.attn_size + attn) * rows_per_region :][
-                            :rows_per_region
-                        ].view(-1)[: int(nbytes or 0)]
-                        for attn, nbytes in enumerate(attn_bytes)
-                    ]
+                    sizes = [int(nbytes or 0) for nbytes in attn_bytes]
+                    total = sum(sizes)
                     gather = (
                         self._fixed_received[stage][i].view(-1)
                         if fixed
                         else torch.empty(total, dtype=region.dtype, device=self.device)
                     )
-                    self._gather_rows(parts, gather[:total])
+                    self._gather_shares(shares, sizes, gather, staging)
                     received.append(gather[:total])
                     continue
-                parts = [
-                    region[(stage * self.attn_size + attn) * rows_per_region :][:count]
-                    for attn, count in enumerate(attn_counts)
-                ]
                 if fixed:
                     gather = self._fixed_received[stage][i]
                 else:
@@ -1349,7 +1466,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                         dtype=region.dtype,
                         device=self.device,
                     )
-                self._gather_rows(parts, gather[: plan.num_recv])
+                self._gather_shares(shares, attn_counts, gather, staging)
                 received.append(gather)
                 if i == 3 and delta:
                     self._delta_meta[stage] = gather[: plan.num_recv].view(-1)
