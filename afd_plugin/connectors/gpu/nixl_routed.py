@@ -123,6 +123,7 @@ import contextlib
 import faulthandler
 import os
 import queue
+import struct
 import signal
 import threading
 import time
@@ -202,6 +203,47 @@ _PROGRESS_THREAD = os.environ.get("AFD_NIXL_PROGRESS_THREAD", "1") != "0"
 # loops once that one is seen complete. Unset or 0: every WRITE is posted at
 # once (the behaviour before this setting).
 _SERIAL_WRITES = os.environ.get("AFD_NIXL_SERIAL_WRITES", "0") == "1"
+
+# AFD_NIXL_WAITLOG=<path prefix>: every _wait_until call appends (start, duration,
+# kind) to <prefix>.<pid>.bin as three little-endian int64 (wall-clock ns, ns,
+# index into <prefix>.<pid>.kinds), one os.write per wait. It gives the time
+# spent waiting on the peers for every step without a profiler.
+_WAITLOG_PATH = os.environ.get("AFD_NIXL_WAITLOG", "")
+
+
+class _WaitLog:
+    def __init__(self, prefix: str) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        self._fd = os.open(f"{prefix}.{os.getpid()}.bin", flags, 0o644)
+        self._kinds_fd = os.open(f"{prefix}.{os.getpid()}.kinds", flags, 0o644)
+        self._kinds: dict[str, int] = {}
+        self._lock = threading.Lock()
+        self._offset = time.time_ns() - time.monotonic_ns()
+
+    def add(self, start_ns: int, what: str) -> None:
+        duration = time.monotonic_ns() - start_ns
+        name = what.split(" ", 1)[0]
+        kind = self._kinds.get(name)
+        if kind is None:
+            with self._lock:
+                kind = self._kinds.get(name)
+                if kind is None:
+                    kind = self._kinds[name] = len(self._kinds)
+                    os.write(self._kinds_fd, f"{kind}\t{name}\n".encode())
+        os.write(
+            self._fd, struct.pack("<qqq", start_ns + self._offset, duration, kind)
+        )
+
+
+_waitlog: _WaitLog | None = None
+
+
+def _waitlog_add(start_ns: int, what: str) -> None:
+    global _waitlog
+    if _waitlog is None:
+        _waitlog = _WaitLog(_WAITLOG_PATH)
+    _waitlog.add(start_ns, what)
+
 # AFD_NIXL_SEND_THREAD=1: post the dispatch WRITEs (Attention) and the partial
 # sums' WRITEs (FFN) from a send thread. The model thread records an event
 # after the rows are copied into the pinned send buffers and hands the WRITEs
@@ -820,6 +862,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         start = time.monotonic()
         deadline = start + TRANSFER_TIMEOUT_S
         report = start + _DEBUG_WAIT_S
+        start_ns = time.monotonic_ns() if _WAITLOG_PATH else 0
         while True:
             self._service_writes()
             finished = done()
@@ -830,6 +873,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     "NIXL routed connector: the send thread failed"
                 ) from self._send_error
             if finished:
+                if _WAITLOG_PATH:
+                    _waitlog_add(start_ns, what)
                 if _DEBUG and time.monotonic() - start > _DEBUG_WAIT_S:
                     self._dbg_always(
                         "%s done after %.1f s", what, time.monotonic() - start
