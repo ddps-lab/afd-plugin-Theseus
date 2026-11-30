@@ -143,6 +143,32 @@ from vllm.distributed.device_communicators.p2p_nccl_all2all import (
     P2pAll2AllPlan,
 )
 from vllm.logger import init_logger
+
+try:
+    # Paced KV pull of a PD-disaggregated decode instance (a vLLM that has
+    # it). Told when the partial sums of a stage have arrived, when this rank
+    # starts waiting for the next ones and while it waits, it posts KV in
+    # pieces where this rank could not use the partial sums anyway.
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_pacer import (
+        on_inbound_gap as _kv_inbound_gap,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_pacer import (
+        on_inbound_poll as _kv_inbound_poll,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_pacer import (
+        on_inbound_wait as _kv_inbound_wait,
+    )
+except ImportError:
+
+    def _kv_inbound_gap(nbytes: int) -> None:
+        pass
+
+    def _kv_inbound_poll() -> None:
+        pass
+
+    def _kv_inbound_wait() -> None:
+        pass
+
 from vllm.v1.worker.ubatching import (
     dbo_switch_to_comm_sync,
     dbo_switch_to_compute,
@@ -958,14 +984,22 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 _mark(f"afd_nixl.notif_in[{notif.decode()}:{name}]")
             self._notifs.setdefault(name, []).extend(notifs)
 
-    def _wait_notifs(self, expected: dict[int, bytes]) -> None:
-        """Wait for ``expected[peer]`` from every listed peer (world rank)."""
+    def _wait_notifs(self, expected: dict[int, bytes], kv_gap: bool = False) -> None:
+        """Wait for ``expected[peer]`` from every listed peer (world rank).
+
+        ``kv_gap``: this is an Attention rank waiting for partial sums; the
+        paced KV pull is told (see ``_kv_inbound_wait``).
+        """
         missing = {self._peer_agents[peer]: notif for peer, notif in expected.items()}
+        if kv_gap:
+            _kv_inbound_wait()
 
         def done() -> bool:
             self._collect_notifs()
             for name in [n for n in missing if missing[n] in self._notifs.get(n, [])]:
                 self._notifs[name].remove(missing.pop(name))
+            if kv_gap and missing:
+                _kv_inbound_poll()
             return not missing
 
         self._wait_until(done, f"notification from {sorted(missing)}")
@@ -1354,7 +1388,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         with _profile_range(f"afd_nixl.combine_wait[{stage}]"):
             notif = f"c{plan.seq}".encode()
             self._wait_notifs(
-                {ffn: notif for ffn in range(self.ffn_size) if plan.send_counts[ffn]}
+                {ffn: notif for ffn in range(self.ffn_size) if plan.send_counts[ffn]},
+                kv_gap=True,
             )
         # Gather the result regions of the stage back into the packed
         # (``plan.perm``) order, on the GPU.
@@ -1367,6 +1402,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             # the model dtype.
             state, packed, sent = self._delta_pending.pop(stage)
             row_bytes = state.combine_row_bytes(packed.layer_pos)
+            _kv_inbound_gap(sum(counts) * row_bytes)
             data = torch.empty(
                 sum(counts) * row_bytes, dtype=torch.uint8, device=self.device
             )
@@ -1388,6 +1424,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             state.after_combine(packed, sent, partials)
             back = partials.to(self._results.dtype)
         else:
+            row_bytes = self._results.shape[1] * self._results.element_size()
+            _kv_inbound_gap(sum(counts) * row_bytes)
             back = torch.empty(
                 (sum(counts), self._results.shape[1]),
                 dtype=self._results.dtype,
