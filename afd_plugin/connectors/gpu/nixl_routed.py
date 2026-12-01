@@ -123,8 +123,8 @@ import contextlib
 import faulthandler
 import os
 import queue
-import struct
 import signal
+import struct
 import threading
 import time
 from collections import deque
@@ -168,6 +168,7 @@ except ImportError:
 
     def _kv_inbound_wait() -> None:
         pass
+
 
 from vllm.v1.worker.ubatching import (
     dbo_switch_to_comm_sync,
@@ -256,9 +257,7 @@ class _WaitLog:
                 if kind is None:
                     kind = self._kinds[name] = len(self._kinds)
                     os.write(self._kinds_fd, f"{kind}\t{name}\n".encode())
-        os.write(
-            self._fd, struct.pack("<qqq", start_ns + self._offset, duration, kind)
-        )
+        os.write(self._fd, struct.pack("<qqq", start_ns + self._offset, duration, kind))
 
 
 _waitlog: _WaitLog | None = None
@@ -269,6 +268,7 @@ def _waitlog_add(start_ns: int, what: str) -> None:
     if _waitlog is None:
         _waitlog = _WaitLog(_WAITLOG_PATH)
     _waitlog.add(start_ns, what)
+
 
 # AFD_NIXL_SEND_THREAD=1: post the dispatch WRITEs (Attention) and the partial
 # sums' WRITEs (FFN) from a send thread. The model thread records an event
