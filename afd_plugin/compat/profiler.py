@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
 from vllm.logger import init_logger
@@ -109,8 +109,7 @@ class TriggeredProfiler:
                 self.started = False
                 self.armed = False
                 logger.info(
-                    "AFD GPU %s profiler finished after %d steps; remove %s to "
-                    "re-arm",
+                    "AFD GPU %s profiler finished after %d steps; remove %s to re-arm",
                     self.role,
                     self.steps,
                     self.trigger,
@@ -154,6 +153,7 @@ def create_afd_gpu_profiler(
         role,
         config.trace_dir,
     )
+
     def make_profiler() -> torch.profiler.profile:
         return torch.profiler.profile(
             activities=[
