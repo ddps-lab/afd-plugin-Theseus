@@ -5,6 +5,8 @@ per peer, the rest posted in the order they were issued once it is done."""
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 pytest.importorskip("torch")
@@ -67,6 +69,8 @@ def _connector(serial: bool, monkeypatch) -> tuple[NixlRoutedAFDConnector, FakeA
     connector._active_write = {}
     connector._queued_writes = {}
     connector._pending_combines = []
+    connector._lock = threading.RLock()
+    connector._sending = {}
     connector._peer_agents = {FFN_0: "ffn-0", FFN_1: "ffn-1"}
     return connector, agent
 

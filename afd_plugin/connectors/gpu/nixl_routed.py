@@ -70,6 +70,8 @@ Every host wait is a polling loop that also drives the posted WRITEs to
 completion, because NIXL sends the notification of a WRITE only when its
 state is checked after it finished. ``AFD_NIXL_SERIAL_WRITES=1`` makes the
 same loops post the WRITEs to one peer one at a time (see the setting).
+``AFD_NIXL_SEND_THREAD=1`` posts the dispatch WRITEs (Attention) and the
+partial sums' WRITEs (FFN) from a send thread instead (see the setting).
 The NIXL agent runs NIXL's progress
 thread as well (NIXL's default), unless ``AFD_NIXL_PROGRESS_THREAD=0``: that
 thread polls the UCX worker with no pause and keeps a CPU busy even when
@@ -120,7 +122,10 @@ from __future__ import annotations
 import contextlib
 import faulthandler
 import os
+import queue
 import signal
+import struct
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -138,6 +143,33 @@ from vllm.distributed.device_communicators.p2p_nccl_all2all import (
     P2pAll2AllPlan,
 )
 from vllm.logger import init_logger
+
+try:
+    # Paced KV pull of a PD-disaggregated decode instance (a vLLM that has
+    # it). Told when the partial sums of a stage have arrived, when this rank
+    # starts waiting for the next ones and while it waits, it posts KV in
+    # pieces where this rank could not use the partial sums anyway.
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_pacer import (
+        on_inbound_gap as _kv_inbound_gap,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_pacer import (
+        on_inbound_poll as _kv_inbound_poll,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_pacer import (
+        on_inbound_wait as _kv_inbound_wait,
+    )
+except ImportError:
+
+    def _kv_inbound_gap(nbytes: int) -> None:
+        pass
+
+    def _kv_inbound_poll() -> None:
+        pass
+
+    def _kv_inbound_wait() -> None:
+        pass
+
+
 from vllm.v1.worker.ubatching import (
     dbo_switch_to_comm_sync,
     dbo_switch_to_compute,
@@ -198,6 +230,77 @@ _PROGRESS_THREAD = os.environ.get("AFD_NIXL_PROGRESS_THREAD", "1") != "0"
 # loops once that one is seen complete. Unset or 0: every WRITE is posted at
 # once (the behaviour before this setting).
 _SERIAL_WRITES = os.environ.get("AFD_NIXL_SERIAL_WRITES", "0") == "1"
+
+# AFD_NIXL_WAITLOG=<path prefix>: every _wait_until call appends (start, duration,
+# kind) to <prefix>.<pid>.bin as three little-endian int64 (wall-clock ns, ns,
+# index into <prefix>.<pid>.kinds), one os.write per wait. It gives the time
+# spent waiting on the peers for every step without a profiler.
+_WAITLOG_PATH = os.environ.get("AFD_NIXL_WAITLOG", "")
+
+
+class _WaitLog:
+    def __init__(self, prefix: str) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        self._fd = os.open(f"{prefix}.{os.getpid()}.bin", flags, 0o644)
+        self._kinds_fd = os.open(f"{prefix}.{os.getpid()}.kinds", flags, 0o644)
+        self._kinds: dict[str, int] = {}
+        self._lock = threading.Lock()
+        self._offset = time.time_ns() - time.monotonic_ns()
+
+    def add(self, start_ns: int, what: str) -> None:
+        duration = time.monotonic_ns() - start_ns
+        name = what.split(" ", 1)[0]
+        kind = self._kinds.get(name)
+        if kind is None:
+            with self._lock:
+                kind = self._kinds.get(name)
+                if kind is None:
+                    kind = self._kinds[name] = len(self._kinds)
+                    os.write(self._kinds_fd, f"{kind}\t{name}\n".encode())
+        os.write(self._fd, struct.pack("<qqq", start_ns + self._offset, duration, kind))
+
+
+_waitlog: _WaitLog | None = None
+
+
+def _waitlog_add(start_ns: int, what: str) -> None:
+    global _waitlog
+    if _waitlog is None:
+        _waitlog = _WaitLog(_WAITLOG_PATH)
+    _waitlog.add(start_ns, what)
+
+
+# AFD_NIXL_SEND_THREAD=1: post the dispatch WRITEs (Attention) and the partial
+# sums' WRITEs (FFN) from a send thread. The model thread records an event
+# after the rows are copied into the pinned send buffers and hands the WRITEs
+# over; the thread waits for the event (blocking sync, so it sleeps) and posts
+# them at once, in the order they came. Over TCP, transfer() copies the rows
+# into the socket on the calling thread and releases the GIL meanwhile, so the
+# model thread goes on with its kernels instead of waiting for the packing and
+# doing the copy. The agent and the WRITE bookkeeping are guarded by one lock.
+# While a job is pending, the polling loops let go of the GIL on every pass:
+# they never release it otherwise, so the thread would wait the switch
+# interval (5 ms) to get it back after the event and after transfer(). Unset
+# or 0: the model thread posts (the behaviour before this setting). The
+# aggregated engine's VLLM_P2P_NIXL_SEND_THREAD does the same.
+_SEND_THREAD = os.environ.get("AFD_NIXL_SEND_THREAD", "0") == "1"
+# AFD_NIXL_HOST_GATHER=0: the FFN copies every Attention rank's share of every
+# receive region to the GPU with a copy of its own (the behaviour before this
+# setting: regions x Attention ranks copies per stage). Unset or 1: when the
+# shares of a region are small, they are joined in a pinned host block first
+# and go to the GPU in one copy. What a copy call costs on the host does not
+# depend on its size, so joining pays as long as the host copy of the bytes
+# is cheaper than the calls it saves. A join costs about what
+# _HOST_GATHER_JOIN_COPIES copy calls cost, plus the host copy of the bytes:
+# shares are joined when there are more of them than that and they hold at
+# most _HOST_GATHER_BYTES_PER_COPY bytes per call saved beyond it (decided per
+# region and stage from the sizes that came with the notifications, so the
+# same code serves any number of ranks and any row size; few or large shares
+# keep their direct copies). Same bytes on the GPU either way. The aggregated
+# engine's VLLM_P2P_NIXL_HOST_GATHER does the same.
+_HOST_GATHER = os.environ.get("AFD_NIXL_HOST_GATHER", "1") != "0"
+_HOST_GATHER_BYTES_PER_COPY = 64 * 1024
+_HOST_GATHER_JOIN_COPIES = 3
 # States of a NIXL transfer (``transfer`` / ``check_xfer_state``).
 XFER_IN_FLIGHT = "PROC"
 XFER_DONE = "DONE"
@@ -275,6 +378,64 @@ class QueuedWrite:
     notif: bytes
 
 
+class _HostStaging:
+    """A pinned host block in which the shares of several peers are joined
+    before one copy to the GPU. ``unit`` is the size in bytes of one entry
+    of the block's first dimension (a row, or a byte of a flat block), and
+    ``copied`` the event recorded after the last copy out of the block: the
+    block is not written again before that copy has run."""
+
+    __slots__ = ("block", "unit", "copied")
+
+    def __init__(self, block: torch.Tensor) -> None:
+        self.block = block
+        self.unit = block[0].numel() * block.element_size()
+        self.copied: torch.cuda.Event | None = None
+
+    def free(self) -> bool:
+        return self.copied is None or self.copied.query()
+
+
+class _SendThread:
+    """``AFD_NIXL_SEND_THREAD``: posts the WRITEs handed over by
+    ``NixlRoutedAFDConnector._hand_over`` in the order they came."""
+
+    def __init__(self, connector: NixlRoutedAFDConnector) -> None:
+        self.connector = connector
+        self.jobs: queue.SimpleQueue[
+            tuple[int, torch.cuda.Event | None, Callable[[], None]]
+        ] = queue.SimpleQueue()
+        self.thread = threading.Thread(
+            target=self._run,
+            name=f"afd-nixl-send-{connector.world_rank}",
+            daemon=True,
+        )
+        self.thread.start()
+
+    def _run(self) -> None:
+        connector = self.connector
+        if connector.device.type == "cuda":
+            torch.cuda.set_device(connector.device)
+        while True:
+            slot, event, post = self.jobs.get()
+            try:
+                if event is not None:
+                    with _profile_range(f"afd_nixl.send_wait[{slot}]"):
+                        event.synchronize()
+                with (
+                    _profile_range(f"afd_nixl.send_post[{slot}]"),
+                    connector._lock,
+                ):
+                    post()
+            except BaseException as e:  # noqa: BLE001 - re-raised by the waits
+                connector._send_error = e
+            finally:
+                with connector._lock:
+                    connector._sending[slot] -= 1
+                    if not connector._sending[slot]:
+                        del connector._sending[slot]
+
+
 class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
     """``P2pNcclRoutedAFDConnector`` with the rows carried by NIXL WRITEs."""
 
@@ -339,6 +500,14 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         # peer -> the WRITEs waiting behind it, in the order they were issued.
         self._active_write: dict[int, Any] = {}
         self._queued_writes: dict[int, deque[QueuedWrite]] = {}
+        # Guards the agent and the WRITE bookkeeping (AFD_NIXL_SEND_THREAD
+        # posts from another thread). AFD_NIXL_SEND_THREAD: the thread
+        # (started on first use), slot -> jobs handed over and not yet run,
+        # and the error a job raised.
+        self._lock = threading.RLock()
+        self._sender: _SendThread | None = None
+        self._sending: dict[int, int] = {}
+        self._send_error: BaseException | None = None
         self._notifs: dict[str, list[bytes]] = {}
         # Attention: stage -> plan of the dispatch whose results are pending.
         self._nixl_pending: dict[int, P2pAll2AllPlan] = {}
@@ -356,6 +525,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         # FFN, fixed-size experts launch: per slot, the buffers the received
         # rows are gathered into (empty when the launch is off).
         self._fixed_received: list[list[torch.Tensor]] = []
+        # FFN: every Attention rank's share of each receive region, per stage
+        # (cut once), and the host blocks small shares are joined in.
+        self._recv_shares: list[list[list[torch.Tensor]]] = []
+        self._recv_staging: list[list[_HostStaging | None]] = []
 
     # ---------------------------------------------------------------- debug
     def _dbg(self, fmt: str, *args: Any) -> None:
@@ -444,6 +617,29 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 ]
                 for _ in range(self.num_slots)
             ]
+        if self.is_ffn:
+            # Delta dispatch: the rows region holds each rank's rows packed at
+            # their own sizes, so its shares are cut as bytes.
+            self._recv_shares = [
+                [
+                    [
+                        (share.view(-1) if i == 0 and delta.enabled else share)
+                        for share in (
+                            region[(stage * peers + attn) * self.max_tokens :][
+                                : self.max_tokens
+                            ]
+                            for attn in range(peers)
+                        )
+                    ]
+                    for i, region in enumerate(self._rows)
+                ]
+                for stage in range(self.num_slots)
+            ]
+            if _HOST_GATHER:
+                self._recv_staging = [
+                    [self._host_staging(shares[0], peers, pin) for shares in regions]
+                    for regions in self._recv_shares
+                ]
         self.agent = nixl_agent(
             _agent_name(self.world_rank),
             nixl_agent_config(
@@ -488,7 +684,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         logger.info(
             "NIXL routed AFD connector ready: role=%s world_rank=%d peers=%s "
             "region_rows=%d slots=%d backend=%s progress_thread=%s "
-            "serial_writes=%s",
+            "serial_writes=%s send_thread=%s host_gather=%s",
             self.afd_config.role,
             self.world_rank,
             list(self._peer_agents),
@@ -497,6 +693,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             NIXL_BACKEND,
             _PROGRESS_THREAD,
             _SERIAL_WRITES,
+            _SEND_THREAD,
+            _HOST_GATHER,
         )
         if _DEBUG:
             # kill -USR1 <pid>: every thread's stack, the process keeps running.
@@ -653,6 +851,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         it was posted only once its state is checked, so every host wait
         calls this in its loop and the peers see the rows promptly.
         """
+        with self._lock:
+            self._service_writes_locked()
+
+    def _service_writes_locked(self) -> None:
         assert self.agent is not None
         # The staging copies are in stage order on one compute stream, so
         # the first unfinished one blocks the later ones as well.
@@ -686,36 +888,56 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         start = time.monotonic()
         deadline = start + TRANSFER_TIMEOUT_S
         report = start + _DEBUG_WAIT_S
+        start_ns = time.monotonic_ns() if _WAITLOG_PATH else 0
         while True:
             self._service_writes()
-            if done():
+            finished = done()
+            # After done(): a send thread job it saw finish has recorded its
+            # error by then.
+            if self._send_error is not None:
+                raise RuntimeError(
+                    "NIXL routed connector: the send thread failed"
+                ) from self._send_error
+            if finished:
+                if _WAITLOG_PATH:
+                    _waitlog_add(start_ns, what)
                 if _DEBUG and time.monotonic() - start > _DEBUG_WAIT_S:
                     self._dbg_always(
                         "%s done after %.1f s", what, time.monotonic() - start
                     )
                 return
+            if self._sending:
+                # Let a send thread job take the GIL (see the setting).
+                time.sleep(0)
             if _DEBUG and time.monotonic() > report:
                 report += _DEBUG_WAIT_S
+                agent = self.agent
+                with self._lock:
+                    writes = (
+                        {
+                            slot: [
+                                XFER_QUEUED
+                                if isinstance(h, QueuedWrite)
+                                else agent.check_xfer_state(h)
+                                for h in hs
+                            ]
+                            for slot, hs in self._writes.items()
+                        }
+                        if agent is not None
+                        else {}
+                    )
+                    sending = dict(self._sending)
                 self._dbg_always(
                     "still waiting %s for %.1f s: writes=%s pending_combines=%s "
-                    "unconsumed_notifs=%s",
+                    "sending=%s unconsumed_notifs=%s",
                     what,
                     time.monotonic() - start,
-                    {
-                        slot: [
-                            XFER_QUEUED
-                            if isinstance(h, QueuedWrite)
-                            else self.agent.check_xfer_state(h)
-                            for h in hs
-                        ]
-                        for slot, hs in self._writes.items()
-                    }
-                    if self.agent is not None
-                    else {},
+                    writes,
                     [
                         (p.slot, p.notif, p.ready.query())
                         for p in self._pending_combines
                     ],
+                    sending,
                     {k: v for k, v in self._notifs.items() if v},
                 )
             if time.monotonic() > deadline:
@@ -727,29 +949,57 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._wait_until(event.query, what)
 
     def _finish_writes(self, slot: int | None = None) -> None:
-        """Wait until the WRITEs of ``slot`` (or of every slot) have completed."""
+        """Wait until the WRITEs of ``slot`` (or of every slot) have completed,
+        those still with the send thread included."""
 
         def done() -> bool:
-            if slot is None:
-                return not self._writes
-            return slot not in self._writes
+            with self._lock:
+                if slot is None:
+                    return not self._writes and not self._sending
+                return slot not in self._writes and slot not in self._sending
 
         self._wait_until(done, "WRITE")
 
-    def _wait_notifs(self, expected: dict[int, bytes]) -> None:
-        """Wait for ``expected[peer]`` from every listed peer (world rank)."""
+    def _hand_over(self, slot: int, post: Callable[[], None]) -> None:
+        """``AFD_NIXL_SEND_THREAD``: have the send thread run ``post`` once the
+        work queued so far on the current stream has run."""
+        event = None
+        if self.device.type == "cuda":
+            event = torch.cuda.Event(blocking=True)
+            event.record(torch.cuda.current_stream(self.device))
+        if self._sender is None:
+            self._sender = _SendThread(self)
+        with self._lock:
+            self._sending[slot] = self._sending.get(slot, 0) + 1
+        self._sender.jobs.put((slot, event, post))
+
+    def _collect_notifs(self) -> None:
+        """Move the notifications NIXL has received into ``_notifs``."""
         assert self.agent is not None
-        agent = self.agent
+        with self._lock:
+            new = self.agent.get_new_notifs()
+        for name, notifs in new.items():
+            self._dbg("notifs from %s: %s", name, notifs)
+            for notif in notifs:
+                _mark(f"afd_nixl.notif_in[{notif.decode()}:{name}]")
+            self._notifs.setdefault(name, []).extend(notifs)
+
+    def _wait_notifs(self, expected: dict[int, bytes], kv_gap: bool = False) -> None:
+        """Wait for ``expected[peer]`` from every listed peer (world rank).
+
+        ``kv_gap``: this is an Attention rank waiting for partial sums; the
+        paced KV pull is told (see ``_kv_inbound_wait``).
+        """
         missing = {self._peer_agents[peer]: notif for peer, notif in expected.items()}
+        if kv_gap:
+            _kv_inbound_wait()
 
         def done() -> bool:
-            for name, notifs in agent.get_new_notifs().items():
-                self._dbg("notifs from %s: %s", name, notifs)
-                for notif in notifs:
-                    _mark(f"afd_nixl.notif_in[{notif.decode()}:{name}]")
-                self._notifs.setdefault(name, []).extend(notifs)
+            self._collect_notifs()
             for name in [n for n in missing if missing[n] in self._notifs.get(n, [])]:
                 self._notifs[name].remove(missing.pop(name))
+            if kv_gap and missing:
+                _kv_inbound_poll()
             return not missing
 
         self._wait_until(done, f"notification from {sorted(missing)}")
@@ -760,17 +1010,11 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         """Wait for the notification ``<prefix><rows>[:<row bytes>]`` from every
         world rank of ``peers`` and return the row count and, for delta
         dispatch rows, the row size each one announced."""
-        assert self.agent is not None
-        agent = self.agent
         missing = {self._peer_agents[peer]: peer for peer in peers}
         counts: dict[int, tuple[int, int | None]] = {}
 
         def done() -> bool:
-            for name, notifs in agent.get_new_notifs().items():
-                self._dbg("notifs from %s: %s", name, notifs)
-                for notif in notifs:
-                    _mark(f"afd_nixl.notif_in[{notif.decode()}:{name}]")
-                self._notifs.setdefault(name, []).extend(notifs)
+            self._collect_notifs()
             for name in list(missing):
                 notifs = self._notifs.get(name, [])
                 for notif in notifs:
@@ -797,6 +1041,83 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             offset += part.shape[0]
 
     # ------------------------------------------------- attention data path
+    @staticmethod
+    def _host_staging(
+        share: torch.Tensor, peers: int, pin: bool
+    ) -> _HostStaging | None:
+        """The host block for the shares shaped like ``share`` of ``peers``
+        peers: as many entries as joining can ever pay for (None if none)."""
+        unit = share[0].numel() * share.element_size()
+        entries = min(
+            share.shape[0] * peers,
+            _HOST_GATHER_BYTES_PER_COPY * (peers - _HOST_GATHER_JOIN_COPIES) // unit,
+        )
+        if entries <= 0:
+            return None
+        return _HostStaging(
+            torch.empty(
+                (entries, *share.shape[1:]),
+                dtype=share.dtype,
+                device="cpu",
+                pin_memory=pin,
+            )
+        )
+
+    def _gather_shares(
+        self,
+        shares: list[torch.Tensor],
+        sizes: list[int],
+        out: torch.Tensor,
+        staging: _HostStaging | None,
+    ) -> None:
+        """Copy the first ``sizes[p]`` entries (rows, or bytes of a flat
+        share) of every peer's share one after another into the head of
+        ``out`` on the current stream, asynchronously like a kernel.
+
+        With ``staging``, more than ``_HOST_GATHER_JOIN_COPIES`` shares that
+        are small enough (``_HOST_GATHER_BYTES_PER_COPY`` per copy call saved
+        beyond those) are joined in the host block first and take one copy; a
+        block whose previous copy has not run yet is left alone and the shares
+        go one by one, as without ``staging``."""
+        live = [(share, n) for share, n in zip(shares, sizes, strict=True) if n]
+        if not live:
+            return
+        saved = len(live) - _HOST_GATHER_JOIN_COPIES
+        if staging is not None and saved > 0:
+            total = sum(n for _, n in live)
+            if (
+                total * staging.unit <= _HOST_GATHER_BYTES_PER_COPY * saved
+                and total <= staging.block.shape[0]
+                and staging.free()
+            ):
+                host = staging.block.narrow(0, 0, total)
+                torch.cat([share.narrow(0, 0, n) for share, n in live], out=host)
+                out.narrow(0, 0, total).copy_(host, non_blocking=True)
+                if out.is_cuda:
+                    if staging.copied is None:
+                        staging.copied = torch.cuda.Event()
+                    staging.copied.record(torch.cuda.current_stream(out.device))
+                return
+        offset = 0
+        for share, n in live:
+            out.narrow(0, offset, n).copy_(share.narrow(0, 0, n), non_blocking=True)
+            offset += n
+
+    def _post_packed(
+        self, stage: int, stream: torch.cuda.Stream, post: Callable[[], None]
+    ) -> None:
+        """Run ``post`` (the stage's WRITEs) once the packing queued on
+        ``stream`` has landed in the pinned send buffers: on the send thread
+        (``AFD_NIXL_SEND_THREAD``), else here after polling for it."""
+        if _SEND_THREAD:
+            self._hand_over(stage, post)
+            return
+        packed_done = torch.cuda.Event()
+        packed_done.record(stream)
+        self._wait_event(packed_done, "packing")
+        with self._lock:
+            post()
+
     def send_attn_output(
         self,
         hidden_states: torch.Tensor,
@@ -880,37 +1201,64 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 if i == 1:
                     self._mask_copied_ids(packed, stage, plan, pending)
                 sent[:n].copy_(packed[:n], non_blocking=True)
-            packed_done = torch.cuda.Event()
-            packed_done.record(stream)
-            self._wait_event(packed_done, "packing")
             # (address, row bytes) of the first row of the stage's block.
             sources = [
                 (t.data_ptr(), t.stride(0) * t.element_size()) for t in send_rows
             ]
-            offset = 0
-            for ffn in range(self.ffn_size):
-                count = plan.send_counts[ffn]
-                # Every FFN rank hears from every Attention rank for every
-                # stage; the notification carries the row count.
-                notif = f"d{plan.seq}:{count}".encode()
-                if count:
-                    self._write(
-                        stage,
-                        ffn,
-                        [(addr + offset * rb, rb) for addr, rb in sources],
-                        self._region_row(stage, self.attn_size),
-                        count,
-                        notif,
-                    )
-                else:
-                    assert self.agent is not None
-                    self.agent.send_notif(self._peer_agents[ffn], notif)
-                    _mark(f"afd_nixl.write_post[{stage}:{notif.decode()}:{ffn}]")
-                offset += count
+
+            def post() -> None:
+                offset = 0
+                for ffn in range(self.ffn_size):
+                    count = plan.send_counts[ffn]
+                    # Every FFN rank hears from every Attention rank for every
+                    # stage; the notification carries the row count.
+                    notif = f"d{plan.seq}:{count}".encode()
+                    if count:
+                        self._write(
+                            stage,
+                            ffn,
+                            [(addr + offset * rb, rb) for addr, rb in sources],
+                            self._region_row(stage, self.attn_size),
+                            count,
+                            notif,
+                        )
+                    else:
+                        assert self.agent is not None
+                        self.agent.send_notif(self._peer_agents[ffn], notif)
+                        _mark(f"afd_nixl.write_post[{stage}:{notif.decode()}:{ffn}]")
+                    offset += count
+
+            self._post_packed(stage, stream, post)
         # Back to the compute stream: the shared experts run while the rows
         # are on the wire.
         dbo_switch_to_compute()
         self._nixl_pending[stage] = plan
+
+    def _delta_pack_views(
+        self, stage: int, block: slice
+    ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor]:
+        """The stage's block of the pack buffers, and its bytes and words
+        flat, sliced once per stage (the aggregated engine's ``delta_packs``).
+        Built on first use, so connectors set up without ``__init__`` in the
+        tests have it as well."""
+        views = self.__dict__.setdefault("_pack_views", {})
+        got = views.get(stage)
+        if got is None:
+            rows = [t[block] for t in self._pack]
+            got = views[stage] = (rows, rows[0].view(-1), rows[3].view(-1))
+        return got
+
+    def _delta_row_range(self) -> tuple[int, int]:
+        """The smallest and largest row of the delta dispatch mode, worked
+        out once (the aggregated prepare/finalize's ``row_bytes``)."""
+        got = self.__dict__.get("_row_range")
+        if got is None:
+            hidden = self.spec.hidden_size
+            got = self.__dict__["_row_range"] = (
+                self.delta_dispatch.min_row_bytes(hidden),
+                self.delta_dispatch.max_row_bytes(hidden),
+            )
+        return got
 
     def _send_attn_delta(
         self,
@@ -963,16 +1311,14 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         block_rows = self.ffn_size * self.max_tokens
         block = slice(stage * block_rows, (stage + 1) * block_rows)
         send_rows = [t[block] for t in self._rows]
-        pack_rows = [t[block] for t in self._pack]
-        send_bytes, pack_bytes = send_rows[0].view(-1), pack_rows[0].view(-1)
+        pack_rows, pack_bytes, pack_words = self._delta_pack_views(stage, block)
+        send_bytes = send_rows[0].view(-1)
         n, total = plan.num_send, sum(totals)
         with _profile_range(f"afd_nixl.dispatch_write[{stage}]"):
             # Rows (and their words) packed destination-major in one kernel
             # into the GPU pack buffers, the routing columns as in the plain
             # path, then everything copied into the pinned send buffers.
-            state.encode(
-                packed, src, n, pack_bytes, pack_rows[3].view(-1), self.role_rank
-            )
+            state.encode(packed, src, n, pack_bytes, pack_words, self.role_rank)
             send_bytes[:total].copy_(pack_bytes[:total], non_blocking=True)
             for i, column in ((1, ids), (2, weights)):
                 torch.index_select(column, 0, plan.perm, out=pack_rows[i][:n])
@@ -980,34 +1326,36 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     self._mask_copied_ids(pack_rows[1], stage, plan, pending)
                 send_rows[i][:n].copy_(pack_rows[i][:n], non_blocking=True)
             send_rows[3][:n].copy_(pack_rows[3][:n], non_blocking=True)
-            packed_done = torch.cuda.Event()
-            packed_done.record(stream)
-            self._wait_event(packed_done, "packing")
-            row_offset = byte_offset = 0
-            for ffn in range(self.ffn_size):
-                count, nbytes = plan.send_counts[ffn], totals[ffn]
-                notif = f"d{plan.seq}:{count}:{nbytes}".encode()
-                if count:
-                    spans = [(send_bytes.data_ptr() + byte_offset, nbytes)] + [
-                        (
-                            t.data_ptr() + row_offset * t.stride(0) * t.element_size(),
-                            count * t.stride(0) * t.element_size(),
+
+            def post() -> None:
+                row_offset = byte_offset = 0
+                for ffn in range(self.ffn_size):
+                    count, nbytes = plan.send_counts[ffn], totals[ffn]
+                    notif = f"d{plan.seq}:{count}:{nbytes}".encode()
+                    if count:
+                        spans = [(send_bytes.data_ptr() + byte_offset, nbytes)] + [
+                            (
+                                t.data_ptr()
+                                + row_offset * t.stride(0) * t.element_size(),
+                                count * t.stride(0) * t.element_size(),
+                            )
+                            for t in send_rows[1:]
+                        ]
+                        self._write_spans(
+                            stage,
+                            ffn,
+                            spans,
+                            self._region_row(stage, self.attn_size),
+                            notif,
                         )
-                        for t in send_rows[1:]
-                    ]
-                    self._write_spans(
-                        stage,
-                        ffn,
-                        spans,
-                        self._region_row(stage, self.attn_size),
-                        notif,
-                    )
-                else:
-                    assert self.agent is not None
-                    self.agent.send_notif(self._peer_agents[ffn], notif)
-                    _mark(f"afd_nixl.write_post[{stage}:{notif.decode()}:{ffn}]")
-                row_offset += count
-                byte_offset += nbytes
+                    else:
+                        assert self.agent is not None
+                        self.agent.send_notif(self._peer_agents[ffn], notif)
+                        _mark(f"afd_nixl.write_post[{stage}:{notif.decode()}:{ffn}]")
+                    row_offset += count
+                    byte_offset += nbytes
+
+            self._post_packed(stage, stream, post)
         dbo_switch_to_compute()
         self._nixl_pending[stage] = plan
         self._delta_pending[stage] = (state, packed, n)
@@ -1040,7 +1388,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         with _profile_range(f"afd_nixl.combine_wait[{stage}]"):
             notif = f"c{plan.seq}".encode()
             self._wait_notifs(
-                {ffn: notif for ffn in range(self.ffn_size) if plan.send_counts[ffn]}
+                {ffn: notif for ffn in range(self.ffn_size) if plan.send_counts[ffn]},
+                kv_gap=True,
             )
         # Gather the result regions of the stage back into the packed
         # (``plan.perm``) order, on the GPU.
@@ -1053,6 +1402,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             # the model dtype.
             state, packed, sent = self._delta_pending.pop(stage)
             row_bytes = state.combine_row_bytes(packed.layer_pos)
+            _kv_inbound_gap(sum(counts) * row_bytes)
             data = torch.empty(
                 sum(counts) * row_bytes, dtype=torch.uint8, device=self.device
             )
@@ -1074,6 +1424,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             state.after_combine(packed, sent, partials)
             back = partials.to(self._results.dtype)
         else:
+            row_bytes = self._results.shape[1] * self._results.element_size()
+            _kv_inbound_gap(sum(counts) * row_bytes)
             back = torch.empty(
                 (sum(counts), self._results.shape[1]),
                 dtype=self._results.dtype,
@@ -1150,8 +1502,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         if delta:
             # The rows' sizes lie between the mode's smallest and largest
             # format (a host check, no GPU sync).
-            low = self.delta_dispatch.min_row_bytes(self.spec.hidden_size)
-            high = self.delta_dispatch.max_row_bytes(self.spec.hidden_size)
+            low, high = self._delta_row_range()
             for count, nbytes in zip(attn_counts, attn_bytes, strict=True):
                 assert nbytes is not None
                 if not count * low <= nbytes <= count * high:
@@ -1169,35 +1520,27 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         # fits. The buffer is free once the experts of its previous use are
         # done (``_slot_consumed``).
         fixed = bool(self._fixed_received)
-        rows_per_region = self.max_tokens
         received: list[torch.Tensor] = []
         with torch.cuda.stream(stream):
             consumed = self._slot_consumed.get(stage)
             if consumed is not None:
                 stream.wait_event(consumed)
-            for i, region in enumerate(self._rows):
+            for i, shares in enumerate(self._recv_shares[stage]):
+                region = self._rows[i]
+                staging = self._recv_staging[stage][i] if self._recv_staging else None
                 if i == 0 and delta:
                     # Each Attention rank's rows are packed at the head of its
                     # region, at their own sizes.
-                    total = sum(int(nbytes or 0) for nbytes in attn_bytes)
-                    parts = [
-                        region[(stage * self.attn_size + attn) * rows_per_region :][
-                            :rows_per_region
-                        ].view(-1)[: int(nbytes or 0)]
-                        for attn, nbytes in enumerate(attn_bytes)
-                    ]
+                    sizes = [int(nbytes or 0) for nbytes in attn_bytes]
+                    total = sum(sizes)
                     gather = (
                         self._fixed_received[stage][i].view(-1)
                         if fixed
                         else torch.empty(total, dtype=region.dtype, device=self.device)
                     )
-                    self._gather_rows(parts, gather[:total])
+                    self._gather_shares(shares, sizes, gather, staging)
                     received.append(gather[:total])
                     continue
-                parts = [
-                    region[(stage * self.attn_size + attn) * rows_per_region :][:count]
-                    for attn, count in enumerate(attn_counts)
-                ]
                 if fixed:
                     gather = self._fixed_received[stage][i]
                 else:
@@ -1206,7 +1549,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                         dtype=region.dtype,
                         device=self.device,
                     )
-                self._gather_rows(parts, gather[: plan.num_recv])
+                self._gather_shares(shares, attn_counts, gather, staging)
                 received.append(gather)
                 if i == 3 and delta:
                     self._delta_meta[stage] = gather[: plan.num_recv].view(-1)
@@ -1277,7 +1620,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             while True:
                 head = self._pending_combines.pop(0)
                 self._wait_event(head.ready, "experts kernel")
-                self._post_combine(head)
+                with self._lock:
+                    self._post_combine(head)
                 if head is last:
                     break
         self._finish_writes(slot)
@@ -1347,15 +1691,18 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     )
                 )
             offset += count
-        self._pending_combines.append(
-            PendingCombineWrite(
-                slot=slot,
-                ready=ready,
-                shares=shares,
-                notif=f"c{plan.seq}".encode(),
-                packed=self.combine.enabled,
-            )
+        pending = PendingCombineWrite(
+            slot=slot,
+            ready=ready,
+            shares=shares,
+            notif=f"c{plan.seq}".encode(),
+            packed=self.combine.enabled,
         )
+        if _SEND_THREAD:
+            # The current stream is the one ``ready`` was recorded on.
+            self._hand_over(slot, lambda: self._post_combine(pending))
+        else:
+            self._pending_combines.append(pending)
         self._dbg(
             "F staged combine slot=%d seq=%d rows=%d", slot, plan.seq, plan.num_recv
         )
