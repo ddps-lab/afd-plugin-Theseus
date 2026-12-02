@@ -39,18 +39,29 @@ logger = init_logger(f"vllm.{__name__}")
 GRAPH_ROW_STEP = int(os.environ.get("AFD_ATTN_GRAPH_ROW_STEP", "8"))
 # Eager runs before a capture (lazy initialization, cuBLAS workspaces).
 GRAPH_WARMUP_RUNS = 2
+# The graphs live outside vLLM's memory budget (about 0.2 MiB per graph of
+# a few kernels, measured on an RTX 3090). No capture starts with less GPU
+# memory free than this (AFD_ATTN_GRAPH_MIN_FREE_MIB); keys seen after that
+# run eagerly.
+GRAPH_MIN_FREE_BYTES = int(os.environ.get("AFD_ATTN_GRAPH_MIN_FREE_MIB", "1024")) << 20
 
 
 class SegmentGraphs:
     """One GPU-only piece of the Attention layer, replayed from CUDA graphs."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, capture_stream: torch.cuda.Stream) -> None:
+        """``capture_stream``: the side stream the captures run on, one for
+        all the instances of a model. cuBLAS keeps a workspace per stream, and
+        ``torch.cuda.Stream()`` per capture cycles through a pool of 32
+        streams: up to 32 workspaces (768 MiB measured on an RTX 3090)."""
         self.name = name
+        self._capture_stream = capture_stream
         self._pool: tuple[int, int] | None = None
         self._graphs: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
         self._buffers: dict[
             tuple[int, int], tuple[list[torch.Tensor], list[torch.Tensor]]
         ] = {}
+        self._capture_stopped = False
 
     @property
     def num_graphs(self) -> int:
@@ -71,6 +82,20 @@ class SegmentGraphs:
         padded = -(-rows // GRAPH_ROW_STEP) * GRAPH_ROW_STEP
         graph = self._graphs.get((layer_idx, slot, padded))
         if graph is None:
+            if self._capture_stopped:
+                return tuple(fn(*inputs))
+            free_bytes, _ = torch.cuda.mem_get_info()
+            if free_bytes < GRAPH_MIN_FREE_BYTES:
+                self._capture_stopped = True
+                logger.warning(
+                    "AFD attention graphs %s: %d MiB of GPU memory free, below "
+                    "AFD_ATTN_GRAPH_MIN_FREE_MIB; no more captures, new row "
+                    "counts run eagerly (%d graphs kept)",
+                    self.name,
+                    free_bytes >> 20,
+                    len(self._graphs),
+                )
+                return tuple(fn(*inputs))
             graph = self._capture(layer_idx, slot, padded, fn, inputs)
         static_in, static_out = self._buffers[(slot, padded)]
         for buf, x in zip(static_in, inputs, strict=True):
@@ -108,7 +133,7 @@ class SegmentGraphs:
             )
         static_in, static_out = bufs
         current = torch.cuda.current_stream()
-        side = torch.cuda.Stream()
+        side = self._capture_stream
         side.wait_stream(current)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.stream(side):

@@ -1141,8 +1141,12 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
         (``DeepseekAttention``), no tensor or sequence parallelism, no delta
         dispatch, no routing replay and no fp16 (whose overflow scaling the
         graphed layer leaves out)."""
-        shared_graphs = SegmentGraphs("shared_experts")
-        layer_graphs = (SegmentGraphs("pre_attention"), SegmentGraphs("post_attention"))
+        capture_stream = torch.cuda.Stream()
+        shared_graphs = SegmentGraphs("shared_experts", capture_stream)
+        layer_graphs = (
+            SegmentGraphs("pre_attention", capture_stream),
+            SegmentGraphs("post_attention", capture_stream),
+        )
         num_shared = num_layer = 0
         for layer in self.layers:
             if not isinstance(layer, AFDDeepseekV2DecoderLayer):
