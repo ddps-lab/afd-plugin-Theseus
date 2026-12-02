@@ -423,8 +423,9 @@ class AFDDeepseekV2RoutedAttentionMoE(native.DeepseekV2MoE):
         use_grouped_topk = not (
             _ROUTER_PLAIN_TOPK and num_expert_group == 1 and topk_group == 1
         )
-        if not use_grouped_topk:
-            logger.info_once(
+        if not use_grouped_topk and layer_idx == config.first_k_dense_replace:
+            # Once per model (the first MoE layer); info_once is rank-gated.
+            logger.info(
                 "AFD attention router: plain top-k for a single expert group "
                 "(AFD_ROUTER_PLAIN_TOPK)"
             )
