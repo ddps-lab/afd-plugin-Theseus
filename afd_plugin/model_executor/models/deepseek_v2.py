@@ -51,7 +51,7 @@ from afd_plugin.model_executor.models.routed_moe import (
 )
 from afd_plugin.v1.worker.dbo import maybe_apply_dbo_yield
 
-logger = init_logger(__name__)
+logger = init_logger(f"vllm.{__name__}")
 
 _DeepseekAdapterConfig: TypeAlias = (
     DeepseekV2Config | DeepseekV3Config | GlmMoeDsaConfig
