@@ -139,6 +139,7 @@ from nixl import nixl_agent, nixl_agent_config
 # Not ``nixl.nixl_thread_sync_t``: that name is the raw binding, and the
 # config only takes this enum.
 from nixl._api import nixl_thread_sync_t
+from vllm.distributed.device_communicators import p2p_plan_triton
 from vllm.distributed.device_communicators.p2p_nccl_all2all import (
     P2pAll2AllPlan,
 )
@@ -1292,13 +1293,24 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             # into the GPU pack buffers, then copied into the pinned send
             # buffers on the same stream.
             n = plan.num_send
-            for i, (src, packed, sent) in enumerate(
-                zip(tensors, pack_rows, send_rows, strict=True)
+            if engine.fused_plan and all(
+                t.dim() == 2 and t.stride(1) == 1 for t in tensors
             ):
-                torch.index_select(src, 0, plan.perm, out=packed[:n])
-                if i == 1:
-                    self._mask_copied_ids(packed, stage, plan, pending)
-                sent[:n].copy_(packed[:n], non_blocking=True)
+                # VLLM_P2P_FUSED_PLAN: the three gathers in one launch.
+                p2p_plan_triton.pack_rows(
+                    plan.perm, tensors, [packed[:n] for packed in pack_rows]
+                )
+                self._mask_copied_ids(pack_rows[1], stage, plan, pending)
+                for packed, sent in zip(pack_rows, send_rows, strict=True):
+                    sent[:n].copy_(packed[:n], non_blocking=True)
+            else:
+                for i, (src, packed, sent) in enumerate(
+                    zip(tensors, pack_rows, send_rows, strict=True)
+                ):
+                    torch.index_select(src, 0, plan.perm, out=packed[:n])
+                    if i == 1:
+                        self._mask_copied_ids(packed, stage, plan, pending)
+                    sent[:n].copy_(packed[:n], non_blocking=True)
             # (address, row bytes) of the first row of the stage's block.
             sources = [
                 (t.data_ptr(), t.stride(0) * t.element_size()) for t in send_rows
