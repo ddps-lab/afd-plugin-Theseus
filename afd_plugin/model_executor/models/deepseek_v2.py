@@ -8,6 +8,7 @@ available where required by the model lifecycle. The forward path transfers
 hidden states between the Attention and FFN roles through the AFD connector.
 """
 
+import os
 from collections.abc import Iterable, Iterator
 from typing import Any, TypeAlias
 
@@ -65,6 +66,14 @@ def _is_moe_layer(config: _DeepseekAdapterConfig, layer_idx: int) -> bool:
         and layer_idx % moe_layer_freq == 0
     )
 
+
+# AFD_ROUTER_PLAIN_TOPK=1: with a single expert group (n_group = topk_group = 1)
+# the Attention-side router picks the top-k experts with the plain top-k router
+# (one topk_softmax kernel) instead of the torch.compile'd grouped top-k, which
+# computes the same choice with a dozen small ops and a Dynamo guard check per
+# call. The plain router returns the experts sorted by score; grouped top-k
+# leaves them unsorted, so the FFN sums the same experts in another order.
+_ROUTER_PLAIN_TOPK = os.environ.get("AFD_ROUTER_PLAIN_TOPK", "0") == "1"
 
 _ATTENTION_ROLE = frozenset(("attention",))
 _FFN_ROLE = frozenset(("ffn",))
@@ -409,13 +418,23 @@ class AFDDeepseekV2RoutedAttentionMoE(native.DeepseekV2MoE):
         # The same router the native FusedMoE builds. routed_scaling_factor is
         # applied to the routed output (apply_routed_scale_to_output), so the
         # router runs with 1.0 like the native CUDA path.
+        num_expert_group = getattr(config, "n_group", 1)
+        topk_group = getattr(config, "topk_group", 1)
+        use_grouped_topk = not (
+            _ROUTER_PLAIN_TOPK and num_expert_group == 1 and topk_group == 1
+        )
+        if not use_grouped_topk:
+            logger.info_once(
+                "AFD attention router: plain top-k for a single expert group "
+                "(AFD_ROUTER_PLAIN_TOPK)"
+            )
         self.router = create_fused_moe_router(
             top_k=int(config.num_experts_per_tok),
             global_num_experts=self.n_routed_experts,
             renormalize=config.norm_topk_prob,
-            use_grouped_topk=True,
-            num_expert_group=getattr(config, "n_group", 1),
-            topk_group=getattr(config, "topk_group", 1),
+            use_grouped_topk=use_grouped_topk,
+            num_expert_group=num_expert_group if use_grouped_topk else None,
+            topk_group=topk_group if use_grouped_topk else None,
             scoring_func=getattr(config, "scoring_func", "softmax"),
             routed_scaling_factor=1.0,
             e_score_correction_bias=self.gate.e_score_correction_bias,
