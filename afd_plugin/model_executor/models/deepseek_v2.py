@@ -1153,8 +1153,10 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
             if mlp.shared_experts is not None:
                 mlp.shared_graphs = shared_graphs
                 num_shared += 1
+            # Layer 0 has no residual yet and runs natively.
             if (
-                isinstance(layer.self_attn, native.DeepseekAttention)
+                layer.layer_idx > 0
+                and isinstance(layer.self_attn, native.DeepseekAttention)
                 and mlp.tp_size == 1
                 and not layer.use_sequence_parallel_moe
                 and mlp.experts.delta is None
