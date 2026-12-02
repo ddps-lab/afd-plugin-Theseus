@@ -131,6 +131,8 @@ from afd_plugin.delta_dispatch import (
     CODE_SHIFT,
     CombineConfig,
     DeltaDispatchConfig,
+    FormatLevel,
+    format_levels_from_vllm_config,
 )
 from afd_plugin.distributed import init_afd_process_group
 from afd_plugin.expert_copies import CopyRouter, mask_other_ranks, placement_has_copies
@@ -460,11 +462,19 @@ def expert_placement_digest(
     return digest or 1
 
 
-def wire_settings_digest(delta: DeltaDispatchConfig, combine: CombineConfig) -> int:
+def wire_settings_digest(
+    delta: DeltaDispatchConfig,
+    combine: CombineConfig,
+    levels: list[FormatLevel] | None = None,
+) -> int:
     """A nonzero 63-bit digest of the delta dispatch and combine settings and
     of the row formats and word layout, compared across ranks at init (both
-    sides must encode and decode alike, also when built from different code)."""
-    text = json.dumps([repr(delta), repr(combine), CODE_FORMATS, CODE_SHIFT])
+    sides must encode and decode alike, also when built from different code).
+    With several formats (``levels``) they are all part of it."""
+    parts = [repr(delta), repr(combine), CODE_FORMATS, CODE_SHIFT]
+    if levels is not None and len(levels) > 1:
+        parts.append(repr(levels))
+    text = json.dumps(parts)
     digest = int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big") >> 1
     return digest or 1
 
@@ -618,6 +628,8 @@ class P2pNcclRoutedAFDConnector(AFDConnectorBase):
         # connector accepts it in connector_extra_config, so it is off here.
         self.delta_dispatch = DeltaDispatchConfig.from_vllm_config(vllm_config)
         self.combine = CombineConfig.from_vllm_config(vllm_config)
+        # The formats a run switches between (one: the settings above).
+        self._levels = format_levels_from_vllm_config(vllm_config)
         self._ffn_model: Any | None = None
         self.num_local_experts = self.spec.num_experts // self.ffn_size
         # Experts per FFN rank when the placement is uneven (None: even).
@@ -675,6 +687,16 @@ class P2pNcclRoutedAFDConnector(AFDConnectorBase):
         self.control_plane = P2pNcclRoutedControlPlane(self)
 
     # ------------------------------------------------------------ lifecycle
+    @property
+    def levels(self) -> list[FormatLevel]:
+        """The formats a run switches between (level 0: ``delta_dispatch`` /
+        ``combine``)."""
+        levels = self.__dict__.get("_levels")
+        if levels is None:
+            delta = self.delta_dispatch
+            levels = [FormatLevel(delta.mode, delta, self.combine)]
+        return levels
+
     def bind_ffn_model(self, model: Any) -> None:
         """FFN role: hand over the loaded model before init_afd_connector()."""
         self._ffn_model = model
@@ -887,7 +909,7 @@ class P2pNcclRoutedAFDConnector(AFDConnectorBase):
             [
                 *(self.expert_counts or [0] * self.ffn_size),
                 self._placement_digest,
-                wire_settings_digest(self.delta_dispatch, self.combine),
+                wire_settings_digest(self.delta_dispatch, self.combine, self.levels),
             ],
             dtype=torch.int64,
             device=self.device,

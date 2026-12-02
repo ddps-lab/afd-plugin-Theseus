@@ -35,6 +35,7 @@ from afd_plugin.delta_dispatch import (
     decode_rows_reference,
     encode_combine_reference,
     encode_rows_reference,
+    format_levels,
     row_bytes,
 )
 
@@ -166,6 +167,8 @@ def _drive(
     stages: int,
     combine: CombineConfig | None = None,
     forwards: int = 1,
+    levels=None,
+    choose=None,
 ):
     """Run Attention ranks and FFN ranks through the MoE layers the way the
     connector and the model do, with a loopback wire. Per (layer, stage,
@@ -177,14 +180,18 @@ def _drive(
     owner = torch.arange(NUM_EXPERTS) % num_ffn
     combine = combine or CombineConfig()
     rb = 0
+    # Several formats (``levels``): ``choose(step, layer position, stage)``
+    # picks the level of every Attention rank's dispatch.
     attn = [
         AttentionDeltaState(
-            cfg, MOE_LAYERS, ROUTED_SCALE, num_ffn, TOKENS, HIDDEN, combine
+            cfg, MOE_LAYERS, ROUTED_SCALE, num_ffn, TOKENS, HIDDEN, combine, levels
         )
         for _ in range(num_attn)
     ]
     ffn = [
-        FFNDeltaState(cfg, MOE_LAYERS, ROUTED_SCALE, HIDDEN, num_attn, TOKENS, combine)
+        FFNDeltaState(
+            cfg, MOE_LAYERS, ROUTED_SCALE, HIDDEN, num_attn, TOKENS, combine, levels
+        )
         for _ in range(num_ffn)
     ]
     h = {
@@ -193,8 +200,10 @@ def _drive(
         for s in range(stages)
     }
     steps = []
-    for layer in [layer for _ in range(forwards) for layer in MOE_LAYERS]:
+    for step, layer in [(f, layer) for f in range(forwards) for layer in MOE_LAYERS]:
         for s in range(stages):
+            pos = MOE_LAYERS.index(layer)
+            level = choose(step, pos, s) if choose else 0
             sent = {}
             for a in range(num_attn):
                 h_prime = (
@@ -203,7 +212,7 @@ def _drive(
                 ids = torch.randint(0, NUM_EXPERTS, (TOKENS, TOP_K), generator=gen)
                 weights = torch.rand(TOKENS, TOP_K, generator=gen)
                 order = _order(owner, ids, num_ffn)
-                packed = attn[a].prepare(layer, s, order, TOKENS)
+                packed = attn[a].prepare(layer, s, order, TOKENS, level)
                 n = int((order < num_ffn * TOKENS).sum())
                 counts = torch.bincount(order[:n] // TOKENS, minlength=num_ffn)
                 totals = attn[a].ffn_bytes(packed, counts.tolist())
@@ -227,7 +236,7 @@ def _drive(
                         origin += [(a, int(i)) for i in rows]
                 data = torch.cat(parts) if parts else torch.zeros(0, dtype=torch.uint8)
                 word = torch.cat(words) if words else torch.zeros(0, dtype=torch.int32)
-                ffn[f].receive(s, word)
+                ffn[f].receive(s, word, level)
                 launch = len(origin) + 2  # fixed-size launch: two padding rows
                 x = ffn[f].decode(layer, s, data, _norm_into, launch, torch.bfloat16)
                 assert x.shape == (launch, HIDDEN)
@@ -241,16 +250,16 @@ def _drive(
                             partial[r] += weights[t, k] * _expert(x[r], int(ids[t, k]))
                 partial = partial.to(torch.bfloat16)
                 ffn[f].after_experts(s, partial)
-                if combine.enabled:
+                rb = ffn[f].combine_row_bytes(s)
+                if rb:
                     # The compressed rows (this layer's row size), Attention
                     # rank major like the received ones: each Attention
                     # rank's share is a span.
-                    rb = ffn[f].combine_row_bytes(s)
-                    assert rb == attn[0].combine_row_bytes(MOE_LAYERS.index(layer))
+                    assert rb == attn[0].combine_row_bytes(pos, level)
                     cbytes = ffn[f].combine_bytes(s, len(origin)).clone()
                     assert cbytes.numel() == len(origin) * rb
                 for r, (a, i) in enumerate(origin):
-                    wire = cbytes[r * rb : (r + 1) * rb] if combine.enabled else None
+                    wire = cbytes[r * rb : (r + 1) * rb] if rb else None
                     results[a].append((i, partial[r], x[r].clone(), f, wire))
             for a in range(num_attn):
                 h_prime, ids, weights, packed, n, _, meta, totals = sent[a]
@@ -259,14 +268,12 @@ def _drive(
                 for i, part, x_row, f, _ in results[a]:
                     exact[i] = part
                     inputs[(f, int(packed.flat[i]) % TOKENS)] = x_row
-                if combine.enabled:
+                if attn[a].combine_row_bytes(pos, level):
                     # Gathered in the dispatch order (FFN rank major, as the
                     # connector reads the regions), rebuilt, into the states.
                     by_row = sorted(results[a], key=lambda item: item[0])
                     data = torch.cat([item[4] for item in by_row])
-                    received = (
-                        attn[a].decode_combine(s, data, n, packed.layer_pos).clone()
-                    )
+                    received = attn[a].decode_combine(s, data, n, pos, level).clone()
                     attn[a].after_combine(packed, n, received)
                     back = received.to(torch.bfloat16)
                 else:
@@ -294,6 +301,7 @@ def _drive(
                         "bytes": torch.tensor(totals),
                         "exact": exact.float(),
                         "received": back.float(),
+                        "level": level,
                     }
                 )
             # Snapshots: the states right after this (layer, stage).
@@ -1033,6 +1041,7 @@ def test_missing_rows_are_an_error() -> None:
         ("delta_int4", "bf16"),
         ("delta_fp32", "bf16"),
         ("full_bf16", "bf16"),
+        ("bf16_state", "bf16"),
         ("x_int4", "bf16"),
         ("x_int8", "bf16"),
         ("delta_int3", "int4"),
@@ -1140,6 +1149,7 @@ def test_triton_kernels_match_reference(
         ("x_int4", "bf16"),
         ("x_int8", "bf16"),
         ("full_bf16", "bf16"),
+        ("bf16_state", "bf16"),
         (
             "delta_int3",
             "int4",
@@ -1577,3 +1587,73 @@ def test_triton_combine_kernels_match_reference(
     back = torch.empty(n, MODEL_HIDDEN, device=KERNEL_DEVICE)
     delta_dispatch_triton.decode_combine(code, data, back, hardware_e4m3=hardware)
     assert torch.equal(back, deq)
+
+
+# ------------------------------------------- switching formats (levels)
+SWITCH_LEVELS = [
+    {"name": "bf16", "delta_dispatch": {"mode": "bf16_state"}},
+    {
+        "name": "int8",
+        "delta_dispatch": {"mode": "delta_int8", "first": "int8"},
+        "combine": {"mode": "int8"},
+    },
+    {
+        "name": "nvfp4",
+        "delta_dispatch": {"mode": "delta_nvfp4", "first": "nvfp4"},
+        "combine": {"mode": "nvfp4"},
+    },
+]
+
+
+@pytest.mark.parametrize("rule", ["layer", "step", "stage"])
+def test_switching_levels_keeps_both_states_identical(rule: str) -> None:
+    # The level changes every MoE layer, every forward or per stage: rows of
+    # one format follow rows of another, with and without combine
+    # compression, and both sides' states stay identical.
+    levels = format_levels({"levels": SWITCH_LEVELS})
+    choose = {
+        "layer": lambda step, pos, stage: (step + pos) % 3,
+        "step": lambda step, pos, stage: step % 3,
+        "stage": lambda step, pos, stage: (stage + 2 * pos) % 3,
+    }[rule]
+    steps = _drive(
+        levels[0].dispatch,
+        2,
+        2,
+        2,
+        levels[0].combine,
+        forwards=3,
+        levels=levels,
+        choose=choose,
+    )
+    assert {step["level"] for step in steps} == {0, 1, 2}
+    for step in steps:
+        if "ffn_states" in step:
+            for f, f_state in enumerate(step["ffn_states"]):
+                for a, a_state in enumerate(step["attn_states"]):
+                    if f_state is None or a_state is None:
+                        continue
+                    assert torch.equal(
+                        f_state[a * TOKENS : (a + 1) * TOKENS],
+                        a_state[f * TOKENS : (f + 1) * TOKENS],
+                    )
+        if step["level"] == 0:
+            # bf16 rows and plain partial sums: exact.
+            assert torch.equal(step["received"], step["exact"])
+            assert (step["codes"] == H_BF16).all()
+
+
+def test_one_level_settings_read_as_before() -> None:
+    # Without ``levels`` the single format is level 0; with them the
+    # single-format readers see the first level.
+    plain = {"delta_dispatch": {"mode": "delta_int8"}, "combine": {"mode": "int8"}}
+    (only,) = format_levels(plain)
+    assert only.dispatch == DeltaDispatchConfig.from_extra_config(plain)
+    assert only.combine == CombineConfig.from_extra_config(plain)
+    switching = {"levels": SWITCH_LEVELS}
+    assert DeltaDispatchConfig.from_extra_config(switching).mode == "bf16_state"
+    assert not CombineConfig.from_extra_config(switching).enabled
+    with pytest.raises(ValueError, match="keeps the states"):
+        format_levels({"levels": [{"delta_dispatch": {"mode": "full_bf16"}}, {}]})
+    with pytest.raises(ValueError, match="not both"):
+        format_levels({**plain, "levels": SWITCH_LEVELS})

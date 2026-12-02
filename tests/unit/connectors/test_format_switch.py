@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""Switching the dispatch format while a server runs: the switch (a rule, a
+control file), the level in the dispatch notification and the connector
+settings that list the formats."""
+
+from __future__ import annotations
+
+import threading
+
+import pytest
+
+from afd_plugin.connectors.gpu.format_switch import FormatSwitch
+
+
+class FakePacer:
+    def __init__(self, mbit: float, backlog_ns: int = 0) -> None:
+        self.mbit, self.rate = mbit, mbit * 1e6 / 8 / 1e9
+        self.backlog = backlog_ns
+        self.calls: list[tuple[float, int | None]] = []
+        self.sent_bytes = self.sends = self.delay_ns = 0
+
+    def backlog_ns(self, now_ns: int | None = None) -> int:
+        return self.backlog
+
+    def set_rate(self, mbit: float, burst_bytes: int | None = None) -> None:
+        self.calls.append((mbit, burst_bytes))
+        self.mbit, self.rate = mbit, mbit * 1e6 / 8 / 1e9
+
+
+def test_control_file_applies_from_the_next_dispatch(tmp_path) -> None:
+    control = tmp_path / "switch.json"
+    pacer = FakePacer(800.0)
+    switch = FormatSwitch(
+        ["bf16", "int8", "nvfp4"], {"control": str(control), "log_s": 0}, pacer, 0
+    )
+
+    def sizes() -> list[int]:
+        return [100, 50, 30]
+
+    assert switch.choose(0, 0, sizes) == 0
+    control.write_text('{"level": "nvfp4", "mbit": 400, "burst": 1000}')
+    assert switch.choose(1, 0, sizes) == 2
+    assert pacer.calls == [(400.0, 1000)]
+    # A file that does not parse keeps the last settings.
+    control.write_text('{"level": ')
+    assert switch.choose(2, 0, sizes) == 2
+    control.write_text('{"rule": "layer_budget", "target_ms": 0.0005}')
+    # 400 Mbit: 50 bytes per microsecond; 0.5 us holds 25 bytes, none fits.
+    assert switch.choose(3, 0, sizes) == 2
+    control.write_text('{"rule": "layer_budget", "target_ms": 0.0015}')
+    assert switch.choose(4, 0, sizes) == 1
+
+
+pytest.importorskip("torch")
+pytest.importorskip("vllm")
+pytest.importorskip("nixl")
+
+from afd_plugin.connectors.gpu.nixl_routed import NixlRoutedAFDConnector  # noqa: E402
+
+LEVELS = [
+    {"name": "bf16", "delta_dispatch": {"mode": "bf16_state"}},
+    {
+        "name": "nvfp4",
+        "delta_dispatch": {"mode": "delta_nvfp4", "first": "nvfp4"},
+        "combine": {"mode": "nvfp4"},
+    },
+]
+
+
+class FakeAgent:
+    def __init__(self, inbox: dict[str, list[bytes]]) -> None:
+        self.inbox = inbox
+
+    def get_new_notifs(self) -> dict[str, list[bytes]]:
+        out, self.inbox = self.inbox, {}
+        return out
+
+
+def test_dispatch_notifications_carry_the_level() -> None:
+    connector = object.__new__(NixlRoutedAFDConnector)
+    connector.agent = FakeAgent(
+        {"a0": [b"d3:2:100:1"], "a1": [b"d3:0:0"], "a2": [b"d3:5"]}
+    )
+    connector._writes = {}
+    connector._pending_combines = []
+    connector._notifs = {}
+    connector._held_notifs = None
+    connector._xferlog = None
+    connector._peer_agents = {8: "a0", 9: "a1", 10: "a2"}
+    connector._lock = threading.RLock()
+    connector._sending, connector._send_error = {}, None
+    got = connector._wait_counts(b"d3:", [8, 9, 10])
+    assert got == {8: (2, 100, 1), 9: (0, 0, None), 10: (5, None, None)}
+
+
+def test_connector_settings_take_the_levels_and_the_switch() -> None:
+    NixlRoutedAFDConnector.parse_extra_config(
+        {"levels": LEVELS, "switch": {"rule": "cycle_layer"}}
+    )
+    with pytest.raises(ValueError, match="combine compression needs"):
+        NixlRoutedAFDConnector.parse_extra_config(
+            {"levels": [{"combine": {"mode": "int8"}}]}
+        )
+    with pytest.raises(ValueError, match="needs delta dispatch"):
+        NixlRoutedAFDConnector.parse_extra_config({"switch": {}})
