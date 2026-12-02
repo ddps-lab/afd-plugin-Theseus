@@ -45,9 +45,14 @@ from afd_plugin.model_executor.models import get_afd_metadata_from_forward_conte
 from afd_plugin.model_executor.models.routed_moe import (
     ResidualRecordingRMSNorm,
     RoutedExpertsProxy,
+    _current_stage_idx,
     is_routed_afd,
     routed_moe_forward,
     run_prerouted_experts,
+)
+from afd_plugin.model_executor.models.segment_graphs import (
+    GRAPH_ROW_STEP,
+    SegmentGraphs,
 )
 from afd_plugin.v1.worker.dbo import maybe_apply_dbo_yield
 
@@ -74,6 +79,11 @@ def _is_moe_layer(config: _DeepseekAdapterConfig, layer_idx: int) -> bool:
 # call. The plain router returns the experts sorted by score; grouped top-k
 # leaves them unsorted, so the FFN sums the same experts in another order.
 _ROUTER_PLAIN_TOPK = os.environ.get("AFD_ROUTER_PLAIN_TOPK", "0") == "1"
+
+# AFD_ATTN_GRAPH=1: the Attention role replays the GPU-only pieces of a routed
+# MoE layer from CUDA graphs (segment_graphs.py) instead of launching their ops
+# one by one; the host steps of the layer stay eager.
+_ATTN_GRAPH = os.environ.get("AFD_ATTN_GRAPH", "0") == "1"
 
 _ATTENTION_ROLE = frozenset(("attention",))
 _FFN_ROLE = frozenset(("ffn",))
@@ -452,21 +462,37 @@ class AFDDeepseekV2RoutedAttentionMoE(native.DeepseekV2MoE):
         else:
             self.shared_experts = None
         self.experts = RoutedExpertsProxy(layer_idx=layer_idx)
+        self.layer_idx = layer_idx
+        # AFD_ATTN_GRAPH: set by the model, one instance for all the layers.
+        self.shared_graphs: SegmentGraphs | None = None
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         already_sequence_parallel: bool = False,
     ) -> torch.Tensor:
+        shared_experts = self.shared_experts
+        if shared_experts is not None and self.shared_graphs is not None:
+            shared_experts = self._graphed_shared_experts
         return routed_moe_forward(
             hidden_states,
             gate=self.gate,
             router=self.router,
             proxy=self.experts,
-            shared_experts=self.shared_experts,
+            shared_experts=shared_experts,
             routed_scaling_factor=self.routed_scaling_factor,
             tp_size=self.tp_size,
         )
+
+    def _graphed_shared_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        assert self.shared_graphs is not None and self.shared_experts is not None
+        mlp = self.shared_experts
+        return self.shared_graphs.run(
+            self.layer_idx,
+            _current_stage_idx(),
+            lambda h: (mlp(h),),
+            [hidden_states],
+        )[0]
 
 
 class AFDDeepseekV2RoutedFFNMoE(native.DeepseekV2MoE):
@@ -990,6 +1016,8 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
         delta, combine = delta_dispatch_configs(vllm_config)
         if delta.enabled:
             self._init_delta_dispatch(delta, vllm_config, afd_config, combine)
+        if _ATTN_GRAPH and afd_config.role == "attention":
+            self._init_attention_graphs()
         # ### PATCH END
 
         if native.get_pp_group().is_last_rank:
@@ -1012,6 +1040,27 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
         )
         self.num_redundant_experts = (
             vllm_config.parallel_config.eplb_config.num_redundant_experts
+        )
+
+    def _init_attention_graphs(self) -> None:
+        """AFD_ATTN_GRAPH: one set of shared-expert graphs for every routed
+        MoE layer of the Attention role."""
+        shared_graphs = SegmentGraphs("shared_experts")
+        num_layers = 0
+        for layer in self.layers:
+            if not isinstance(layer, AFDDeepseekV2DecoderLayer):
+                continue
+            mlp = layer.mlp
+            if isinstance(mlp, AFDDeepseekV2RoutedAttentionMoE) and (
+                mlp.shared_experts is not None
+            ):
+                mlp.shared_graphs = shared_graphs
+                num_layers += 1
+        logger.info(
+            "AFD attention CUDA graphs (AFD_ATTN_GRAPH): shared experts of %d "
+            "layers, rows padded to multiples of %d",
+            num_layers,
+            GRAPH_ROW_STEP,
         )
 
     def _init_delta_dispatch(
