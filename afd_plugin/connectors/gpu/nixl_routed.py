@@ -129,7 +129,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -178,6 +178,7 @@ from vllm.v1.worker.ubatching import (
 
 from afd_plugin.config import AFDConfig
 from afd_plugin.connectors.base import ConnectorExtraInfo
+from afd_plugin.connectors.gpu import link_pacer
 from afd_plugin.connectors.gpu.routed import (
     _IDS_DTYPE,
     _WEIGHTS_DTYPE,
@@ -301,6 +302,11 @@ _SEND_THREAD = os.environ.get("AFD_NIXL_SEND_THREAD", "0") == "1"
 _HOST_GATHER = os.environ.get("AFD_NIXL_HOST_GATHER", "1") != "0"
 _HOST_GATHER_BYTES_PER_COPY = 64 * 1024
 _HOST_GATHER_JOIN_COPIES = 3
+# AFD_NIXL_PACE_MBIT / AFD_NIXL_PACE_BURST: software link speed limit for
+# ranks of one host talking over loopback (see link_pacer); set them on every
+# rank, since a receiver holds back the stamped notifications only when it
+# has the limit on itself. AFD_NIXL_XFERLOG: per-rank transfer log.
+PACE_ENV_PREFIX = "AFD_NIXL"
 # States of a NIXL transfer (``transfer`` / ``check_xfer_state``).
 XFER_IN_FLIGHT = "PROC"
 XFER_DONE = "DONE"
@@ -529,6 +535,14 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         # (cut once), and the host blocks small shares are joined in.
         self._recv_shares: list[list[list[torch.Tensor]]] = []
         self._recv_staging: list[list[_HostStaging | None]] = []
+        # Software link limit and transfer log (link_pacer), off unless their
+        # settings are given. With the limit on: stamped notifications that
+        # are not due yet, as (arrival ns, peer agent name, notification).
+        self._pacer = link_pacer.pacer_from_env(PACE_ENV_PREFIX)
+        self._xferlog = link_pacer.log_from_env(PACE_ENV_PREFIX, f"rank{rank}")
+        self._held_notifs: list[tuple[int, str, bytes]] | None = (
+            [] if self._pacer is not None else None
+        )
 
     # ---------------------------------------------------------------- debug
     def _dbg(self, fmt: str, *args: Any) -> None:
@@ -705,10 +719,17 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             self.flush_ffn_output()
         self._nixl_pending.clear()
         self._slot_consumed.clear()
+        xferlog = self.__dict__.get("_xferlog")
+        if xferlog is not None:
+            xferlog.flush()
         super().close()
 
     def reset_step_state(self) -> None:
         super().reset_step_state()
+        xferlog = self.__dict__.get("_xferlog")
+        if xferlog is not None:
+            now = time.monotonic_ns()
+            xferlog.add("T", now, now, -1, 0, b"")
         if self._nixl_pending:
             logger.warning(
                 "NIXL routed AFD connector: %d dispatches of the previous step "
@@ -793,11 +814,31 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             state,
         )
 
+    def _stamp(self, peer: int, nbytes: int, notif: bytes) -> bytes:
+        """``notif`` as sent with ``nbytes`` to world rank ``peer``: with the
+        link limit on, stamped with its arrival time over the limited link.
+        Logs the transfer when the transfer log is on."""
+        pacer = self.__dict__.get("_pacer")
+        xferlog = self.__dict__.get("_xferlog")
+        if pacer is None and xferlog is None:
+            return notif
+        now = time.monotonic_ns()
+        arrival = now if pacer is None else pacer.arrival_ns(nbytes, now)
+        if xferlog is not None:
+            xferlog.add("S", now, arrival, peer, nbytes, notif)
+        return notif if pacer is None else link_pacer.stamp(notif, arrival)
+
     def _post_write(self, write: QueuedWrite) -> str:
         """Post ``write`` now, or queue it behind the WRITE in flight to its
         peer when ``AFD_NIXL_SERIAL_WRITES`` is on. Either way it stays in
         ``_writes`` of its slot until it is seen complete, so the waits on a
-        slot cover a queued WRITE as well."""
+        slot cover a queued WRITE as well. The link limit counts the WRITE's
+        bytes when it is issued here, queued or not."""
+        stamped = self._stamp(
+            write.peer, sum(size for _, size, _ in write.src), write.notif
+        )
+        if stamped is not write.notif:
+            write = replace(write, notif=stamped)
         if _SERIAL_WRITES and write.peer in self._active_write:
             self._queued_writes.setdefault(write.peer, deque()).append(write)
             self._writes.setdefault(write.slot, []).append(write)
@@ -974,15 +1015,40 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._sender.jobs.put((slot, event, post))
 
     def _collect_notifs(self) -> None:
-        """Move the notifications NIXL has received into ``_notifs``."""
+        """Move the notifications NIXL has received into ``_notifs``. With the
+        link limit on, a stamped notification goes in only once its arrival
+        time has come (until then the rows it announces count as still on the
+        link)."""
         assert self.agent is not None
+        held = self.__dict__.get("_held_notifs")
+        xferlog = self.__dict__.get("_xferlog")
         with self._lock:
             new = self.agent.get_new_notifs()
         for name, notifs in new.items():
             self._dbg("notifs from %s: %s", name, notifs)
             for notif in notifs:
                 _mark(f"afd_nixl.notif_in[{notif.decode()}:{name}]")
-            self._notifs.setdefault(name, []).extend(notifs)
+            if held is None and xferlog is None:
+                self._notifs.setdefault(name, []).extend(notifs)
+                continue
+            for notif in notifs:
+                body, arrival = link_pacer.split(notif)
+                if held is not None and arrival is not None:
+                    held.append((arrival, name, body))
+                    continue
+                if xferlog is not None:
+                    now = time.monotonic_ns()
+                    xferlog.add("R", now, now, name, 0, body)
+                self._notifs.setdefault(name, []).append(body)
+        if held:
+            now = time.monotonic_ns()
+            due = [item for item in held if item[0] <= now]
+            if due:
+                held[:] = [item for item in held if item[0] > now]
+                for arrival, name, body in due:
+                    if xferlog is not None:
+                        xferlog.add("R", now, arrival, name, 0, body)
+                    self._notifs.setdefault(name, []).append(body)
 
     def _wait_notifs(self, expected: dict[int, bytes], kv_gap: bool = False) -> None:
         """Wait for ``expected[peer]`` from every listed peer (world rank).
@@ -1224,7 +1290,9 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                         )
                     else:
                         assert self.agent is not None
-                        self.agent.send_notif(self._peer_agents[ffn], notif)
+                        self.agent.send_notif(
+                            self._peer_agents[ffn], self._stamp(ffn, 0, notif)
+                        )
                         _mark(f"afd_nixl.write_post[{stage}:{notif.decode()}:{ffn}]")
                     offset += count
 
@@ -1350,7 +1418,9 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                         )
                     else:
                         assert self.agent is not None
-                        self.agent.send_notif(self._peer_agents[ffn], notif)
+                        self.agent.send_notif(
+                            self._peer_agents[ffn], self._stamp(ffn, 0, notif)
+                        )
                         _mark(f"afd_nixl.write_post[{stage}:{notif.decode()}:{ffn}]")
                     row_offset += count
                     byte_offset += nbytes
