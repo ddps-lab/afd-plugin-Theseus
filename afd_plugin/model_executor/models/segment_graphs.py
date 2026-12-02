@@ -26,6 +26,7 @@ capture).
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 
 import torch
@@ -33,8 +34,9 @@ from vllm.logger import init_logger
 
 logger = init_logger(f"vllm.{__name__}")
 
-# Row counts are padded to a multiple of this, one graph per multiple.
-GRAPH_ROW_STEP = 8
+# Row counts are padded to a multiple of this, one graph per multiple
+# (AFD_ATTN_GRAPH_ROW_STEP; 1 records one graph per row count, no padding).
+GRAPH_ROW_STEP = int(os.environ.get("AFD_ATTN_GRAPH_ROW_STEP", "8"))
 # Eager runs before a capture (lazy initialization, cuBLAS workspaces).
 GRAPH_WARMUP_RUNS = 2
 
