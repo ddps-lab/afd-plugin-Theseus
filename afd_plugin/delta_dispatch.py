@@ -62,6 +62,8 @@ Codes by mode (``connector_extra_config = {"delta_dispatch": {...}}``):
 * ``off``: the existing path (``x`` in the wire dtype), untouched.
 * ``full_bf16``: every row ``h_bf16``, no state (checks the FFN-side norm and
   the byte rows).
+* ``bf16_state``: every row ``h_bf16`` and both sides' states follow it
+  (lossless; the unquantized level of a run that switches formats, ``levels``).
 * ``delta_fp32``: first visit ``h_bf16``, then ``d_fp32`` (checks the states
   and the closed loop; outputs must equal ``off``).
 * ``delta_int8`` / ``delta_int4`` / ``delta_int3`` / ``delta_nvfp4``: first
@@ -124,6 +126,7 @@ from afd_plugin.config import connector_extra_config_from_source
 MODES = (
     "off",
     "full_bf16",
+    "bf16_state",
     "delta_fp32",
     "delta_int4",
     "delta_int3",
@@ -378,7 +381,7 @@ class DeltaDispatchConfig:
     @classmethod
     def from_extra_config(cls, extra: Mapping[str, Any] | None) -> DeltaDispatchConfig:
         """From the connector extra config mapping of the AFD config."""
-        return cls.from_mapping((extra or {}).get(EXTRA_CONFIG_KEY))
+        return cls.from_mapping(_first_level(extra).get(EXTRA_CONFIG_KEY))
 
     @classmethod
     def from_vllm_config(cls, vllm_config: Any) -> DeltaDispatchConfig:
@@ -396,7 +399,7 @@ class DeltaDispatchConfig:
     @property
     def stateful(self) -> bool:
         """Both sides keep the per-FFN-rank states (the delta modes)."""
-        return self.mode == "delta_fp32" or self.mode in DELTA_CODES
+        return self.mode in ("delta_fp32", "bf16_state") or self.mode in DELTA_CODES
 
     @property
     def sends_x(self) -> bool:
@@ -409,7 +412,7 @@ class DeltaDispatchConfig:
         """Format code of every row at the ``layer_pos``-th of ``num_layers``
         MoE layers; ``last`` is the MoE layer position of the row's previous
         visit to its FFN rank in this forward (``< 0``: first visit)."""
-        if self.mode == "full_bf16":
+        if self.mode in ("full_bf16", "bf16_state"):
             return torch.full_like(last, H_BF16)
         if self.int8_at(layer_pos):
             if self.mode in X_CODES:
@@ -441,6 +444,7 @@ class DeltaDispatchConfig:
         ``int8_layers``: on the layers outside the list)."""
         fixed = {
             "full_bf16": (H_BF16,),
+            "bf16_state": (H_BF16,),
             "delta_fp32": (H_BF16, D_FP32),
             **{mode: (code,) for mode, code in X_CODES.items()},
         }
@@ -498,7 +502,7 @@ class DeltaDispatchConfig:
     def first_rest_codes(self) -> tuple[int, int]:
         """(format of a first visit, format of a later visit) of a mode whose
         rows all have the same size (``fixed_row_bytes``)."""
-        if self.mode == "full_bf16":
+        if self.mode in ("full_bf16", "bf16_state"):
             return H_BF16, H_BF16
         if self.mode in X_CODES:
             return X_CODES[self.mode], X_CODES[self.mode]
@@ -518,6 +522,25 @@ class DeltaDispatchConfig:
         if self.int8_at(layer_pos):
             return (D_INT8, D_INT8) if self.mode in X_CODES else (H_INT8, D_INT8)
         return self.first_rest_codes()
+
+
+# [theseus p2p_nixl adaptive] Formats a run switches between: the extra
+# config's ``levels`` (most accurate first), each a ``delta_dispatch`` and a
+# ``combine`` mapping with a ``name``; without ``levels`` the one level of the
+# top-level ``delta_dispatch`` / ``combine``. ``switch``: how a rank picks the
+# level of each dispatch (format_switch.FormatSwitch).
+LEVELS_KEY = "levels"
+SWITCH_KEY = "switch"
+
+
+def _first_level(extra: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """``extra``, or its first level when it lists ``levels``: the settings
+    of a single-format reader (``from_extra_config``)."""
+    extra = extra or {}
+    levels = extra.get(LEVELS_KEY)
+    if isinstance(levels, Sequence) and levels and isinstance(levels[0], Mapping):
+        return levels[0]
+    return extra
 
 
 # The row format of each combine compression mode, and the modes that can put
@@ -592,7 +615,7 @@ class CombineConfig:
 
     @classmethod
     def from_extra_config(cls, extra: Mapping[str, Any] | None) -> CombineConfig:
-        return cls.from_mapping((extra or {}).get(COMBINE_KEY))
+        return cls.from_mapping(_first_level(extra).get(COMBINE_KEY))
 
     @classmethod
     def from_vllm_config(cls, vllm_config: Any) -> CombineConfig:
@@ -637,6 +660,68 @@ class CombineConfig:
 
 
 # ------------------------------------------------------- torch reference
+@dataclass(frozen=True)
+class FormatLevel:
+    """One format a run can send with: the dispatch and combine settings."""
+
+    name: str
+    dispatch: DeltaDispatchConfig
+    combine: CombineConfig
+
+
+def format_levels(extra: Mapping[str, Any] | None) -> list[FormatLevel]:
+    """The levels of the extra config (see ``LEVELS_KEY``). Every level of a
+    switching run keeps the states (a delta mode or ``bf16_state``), so any
+    level can follow any other within a forward."""
+    extra = extra or {}
+    raw = extra.get(LEVELS_KEY)
+    if raw is None:
+        cfg = DeltaDispatchConfig.from_extra_config(extra)
+        return [FormatLevel(cfg.mode, cfg, CombineConfig.from_extra_config(extra))]
+    if EXTRA_CONFIG_KEY in extra or COMBINE_KEY in extra:
+        raise ValueError(
+            f"give the formats either in {LEVELS_KEY!r} or in "
+            f"{EXTRA_CONFIG_KEY!r} / {COMBINE_KEY!r}, not both"
+        )
+    if not isinstance(raw, Sequence) or not raw:
+        raise ValueError(f"{LEVELS_KEY} must be a non-empty list")
+    levels = []
+    for item in raw:
+        unknown = set(item) - {"name", EXTRA_CONFIG_KEY, COMBINE_KEY}
+        if unknown:
+            raise ValueError(f"unknown {LEVELS_KEY} keys: {sorted(unknown)}")
+        cfg = DeltaDispatchConfig.from_mapping(item.get(EXTRA_CONFIG_KEY))
+        combine = CombineConfig.from_mapping(item.get(COMBINE_KEY))
+        levels.append(FormatLevel(str(item.get("name", cfg.mode)), cfg, combine))
+    names = [level.name for level in levels]
+    if len(set(names)) != len(names):
+        raise ValueError(f"{LEVELS_KEY} names repeat: {names}")
+    if len(levels) > 1:
+        bad = [lv.name for lv in levels if not lv.dispatch.stateful]
+        if bad:
+            raise ValueError(
+                f"{LEVELS_KEY}: every level of a switching run keeps the states "
+                f"(a delta mode or bf16_state), not {bad}"
+            )
+    return levels
+
+
+def format_levels_from_vllm_config(vllm_config: Any) -> list[FormatLevel]:
+    """``format_levels`` of ``vllm_config``'s settings (the same source on
+    every rank)."""
+    additional_config = getattr(vllm_config, "additional_config", None)
+    return format_levels(connector_extra_config_from_source(additional_config))
+
+
+def switch_settings_from_vllm_config(vllm_config: Any) -> dict[str, Any] | None:
+    """The ``switch`` settings of ``vllm_config`` (None: none)."""
+    additional_config = getattr(vllm_config, "additional_config", None)
+    raw = connector_extra_config_from_source(additional_config).get(SWITCH_KEY)
+    if raw is not None and not isinstance(raw, Mapping):
+        raise ValueError(f"{SWITCH_KEY} must be a mapping")
+    return None if raw is None else dict(raw)
+
+
 def _quantize_groups(
     d: torch.Tensor, bits: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1020,6 +1105,8 @@ class PackedDispatch:
     # host knows them from the plan's row counts, ``ffn_bytes``).
     totals: torch.Tensor | None
     row_size: int = 0
+    # [theseus p2p_nixl adaptive] Index of the level the rows are sent with.
+    level: int = 0
 
 
 class AttentionDeltaState:
@@ -1035,12 +1122,18 @@ class AttentionDeltaState:
         max_tokens: int,
         hidden: int,
         combine: CombineConfig | None = None,
+        levels: Sequence[FormatLevel] | None = None,
     ) -> None:
         if max_tokens > TOKEN_MASK + 1:
             raise ValueError(f"delta dispatch words hold tokens < {TOKEN_MASK + 1}")
         self.cfg, self.layers, self.scale = cfg, _LayerOrder(moe_layers), routed_scale
         self.num_ffn, self.max_tokens, self.hidden = num_ffn, max_tokens, hidden
         self.combine = combine or CombineConfig()
+        # [theseus p2p_nixl adaptive] The formats a dispatch can use (level 0:
+        # cfg / combine) and, per level, the row size of each MoE layer.
+        self.levels = (
+            list(levels) if levels else [FormatLevel(cfg.mode, cfg, self.combine)]
+        )
         # stage -> fp32 [num_ffn * max_tokens, hidden]: rebuilt partial sums.
         self._back: dict[int, torch.Tensor] = {}
         # stage -> fp32 [num_ffn * max_tokens, hidden], int32 [num_ffn * max_tokens]
@@ -1048,13 +1141,18 @@ class AttentionDeltaState:
         self._last: dict[int, torch.Tensor] = {}
         self._totals: dict[int, torch.Tensor] = {}
         self._table: torch.Tensor | None = None
-        cfg.check_layers(self.layers.count)
-        self.combine.check_layers(self.layers.count)
-        check_hardware_e4m3(cfg, self.combine)
-        # Per MoE layer position, one row size for every row of the layer (0:
-        # sizes differ): the offsets are index * size (``_offsets``, made once
-        # per size) and the codes are chosen in the encode kernel.
-        self._fixed = [cfg.layer_row_bytes(p, hidden) for p in range(self.layers.count)]
+        for level in self.levels:
+            level.dispatch.check_layers(self.layers.count)
+            level.combine.check_layers(self.layers.count)
+            check_hardware_e4m3(level.dispatch, level.combine)
+        # Per level and MoE layer position, one row size for every row of the
+        # layer (0: sizes differ): the offsets are index * size (``_offsets``,
+        # made once per size) and the codes are chosen in the encode kernel.
+        self._fixed_levels = [
+            [lv.dispatch.layer_row_bytes(p, hidden) for p in range(self.layers.count)]
+            for lv in self.levels
+        ]
+        self._fixed = self._fixed_levels[0]
         self._offsets: dict[int, torch.Tensor] = {}
 
     def _stage(
@@ -1078,7 +1176,12 @@ class AttentionDeltaState:
         return self._state.get(stage), self._last[stage], self._totals[stage]
 
     def prepare(
-        self, layer_idx: int, stage: int, order: torch.Tensor, num_tokens: int
+        self,
+        layer_idx: int,
+        stage: int,
+        order: torch.Tensor,
+        num_tokens: int,
+        level: int = 0,
     ) -> PackedDispatch:
         """Formats, byte offsets and per-FFN byte totals of the dispatch whose
         destination-major entries are ``order`` (``P2pAll2AllEngine.begin_plan``:
@@ -1093,7 +1196,7 @@ class AttentionDeltaState:
         if pos == 0:
             # A new forward: every token starts with a first visit.
             last.fill_(-1)
-        fixed = self._fixed[pos]
+        fixed = self._fixed_levels[level][pos]
         if fixed:
             # One row size: no per-row work here. The sent entries come first
             # in ``order`` and only those are encoded and read back.
@@ -1117,17 +1220,21 @@ class AttentionDeltaState:
                 offsets[: order.shape[0]],
                 None,
                 fixed,
+                level,
             )
         valid = order < self.num_ffn * num_tokens
         flat = torch.where(valid, order, 0)
-        codes = self.cfg.row_codes(pos, self.layers.count, last[flat])
+        cfg = self.levels[level].dispatch
+        codes = cfg.row_codes(pos, self.layers.count, last[flat])
         assert self._table is not None
         nbytes = self._table[codes.long()] * valid
         offsets = torch.cumsum(nbytes, 0) - nbytes
         per_ffn = torch.zeros(self.num_ffn, dtype=torch.int64, device=order.device)
         per_ffn.index_add_(0, flat // max(num_tokens, 1), nbytes)
         totals.copy_(per_ffn, non_blocking=True)
-        return PackedDispatch(stage, pos, num_tokens, flat, codes, offsets, totals)
+        return PackedDispatch(
+            stage, pos, num_tokens, flat, codes, offsets, totals, 0, level
+        )
 
     def encode(
         self,
@@ -1150,7 +1257,7 @@ class AttentionDeltaState:
             return
         state, last, _ = self._stage(packed.stage, src.device)
         encode_rows(
-            self.cfg,
+            self.levels[packed.level].dispatch,
             src,
             state,
             last,
@@ -1164,6 +1271,16 @@ class AttentionDeltaState:
             meta[:num_send],
         )
 
+    def level_bytes(self, layer_idx: int, num_rows: int) -> list[int]:
+        """[theseus p2p_nixl adaptive] Bytes of ``num_rows`` dispatch rows of
+        MoE layer ``layer_idx`` at each level (a level whose rows differ in
+        size counts its largest row)."""
+        pos = self.layers.position(layer_idx)
+        return [
+            num_rows * (fixed[pos] or lv.dispatch.max_row_bytes(self.hidden))
+            for lv, fixed in zip(self.levels, self._fixed_levels, strict=True)
+        ]
+
     def ffn_bytes(
         self, packed: PackedDispatch, send_counts: Sequence[int]
     ) -> list[int]:
@@ -1173,12 +1290,21 @@ class AttentionDeltaState:
             return [int(c) * packed.row_size for c in send_counts]
         return [int(b) for b in packed.totals.tolist()]
 
-    def combine_row_bytes(self, layer_pos: int) -> int:
-        """Bytes of a compressed combine row at MoE layer position ``layer_pos``."""
-        return self.combine.row_bytes_at(layer_pos, self.layers.count, self.hidden)
+    def combine_row_bytes(self, layer_pos: int, level: int = 0) -> int:
+        """Bytes of a compressed combine row at MoE layer position ``layer_pos``
+        (0 when the level returns plain rows)."""
+        combine = self.levels[level].combine
+        if not combine.enabled:
+            return 0
+        return combine.row_bytes_at(layer_pos, self.layers.count, self.hidden)
 
     def decode_combine(
-        self, stage: int, data: torch.Tensor, num_rows: int, layer_pos: int
+        self,
+        stage: int,
+        data: torch.Tensor,
+        num_rows: int,
+        layer_pos: int,
+        level: int = 0,
     ) -> torch.Tensor:
         """The returned partial sums (fp32 ``[num_rows, hidden]``, dispatch
         order) of MoE layer position ``layer_pos`` rebuilt from the compressed
@@ -1192,10 +1318,9 @@ class AttentionDeltaState:
                 device=data.device,
             )
             self._back[stage] = back
-        code = self.combine.code_at(layer_pos, self.layers.count)
-        decode_combine(
-            code, data, back[:num_rows], hardware_e4m3=self.combine.hardware_e4m3
-        )
+        combine = self.levels[level].combine
+        code = combine.code_at(layer_pos, self.layers.count)
+        decode_combine(code, data, back[:num_rows], hardware_e4m3=combine.hardware_e4m3)
         return back[:num_rows]
 
     def after_combine(
@@ -1223,10 +1348,20 @@ class FFNDeltaState:
         num_attn: int,
         max_tokens: int,
         combine: CombineConfig | None = None,
+        levels: Sequence[FormatLevel] | None = None,
     ) -> None:
         self.cfg, self.layers, self.scale = cfg, _LayerOrder(moe_layers), routed_scale
         self.hidden, self.num_attn, self.max_tokens = int(hidden), num_attn, max_tokens
         self.combine = combine or CombineConfig()
+        # [theseus p2p_nixl adaptive] The formats the rows can come in (see
+        # AttentionDeltaState) and, per stage, the level of the rows being
+        # processed: the combine of a layer goes back in its dispatch's level.
+        self.levels = (
+            list(levels) if levels else [FormatLevel(cfg.mode, cfg, self.combine)]
+        )
+        if len({lv.dispatch.sends_x for lv in self.levels}) > 1:
+            raise ValueError(f"{LEVELS_KEY}: every level sends h' or every level x")
+        self._level: dict[int, int] = {}
         # Combine compression, per stage: the residuals of error feedback
         # (fp32 [num_attn * max_tokens, hidden], by state row), the compressed
         # rows of the last layer (uint8 flat) and their count, and the values
@@ -1239,22 +1374,38 @@ class FFNDeltaState:
         self._pos: dict[int, int] = {}
         self._state: dict[int, torch.Tensor] = {}
         self._rows: dict[int, torch.Tensor] = {}
-        # stage -> words of the received rows (handed over by the connector).
+        # stage -> words of the received rows (handed over by the connector)
+        # and [theseus p2p_nixl adaptive] the level they were sent with.
         self._meta: dict[int, torch.Tensor] = {}
+        self._recv_level: dict[int, int] = {}
         # stage -> h' in the model dtype, and the buffer handed to the experts.
         self._h: dict[int, torch.Tensor] = {}
         self._x: dict[int, torch.Tensor] = {}
         self._table: torch.Tensor | None = None
-        cfg.check_layers(self.layers.count)
-        self.combine.check_layers(self.layers.count)
-        check_hardware_e4m3(cfg, self.combine)
-        # Per MoE layer position, one row size for every row of the layer (0:
-        # sizes differ): the decode kernel finds each row at index * size. It
-        # always reads each row's state row from its word and writes it here
-        # (int32, per stage).
-        self._fixed = [
-            cfg.layer_row_bytes(p, self.hidden) for p in range(self.layers.count)
+        for level in self.levels:
+            level.dispatch.check_layers(self.layers.count)
+            level.combine.check_layers(self.layers.count)
+            check_hardware_e4m3(level.dispatch, level.combine)
+        # Per level and MoE layer position, one row size for every row of the
+        # layer (0: sizes differ): the decode kernel finds each row at index *
+        # size. It always reads each row's state row from its word and writes
+        # it here (int32, per stage).
+        self._fixed_levels = [
+            [
+                lv.dispatch.layer_row_bytes(p, self.hidden)
+                for p in range(self.layers.count)
+            ]
+            for lv in self.levels
         ]
+        self._fixed = self._fixed_levels[0]
+        self._combine_capacity = max(
+            (
+                lv.combine.max_row_bytes(self.hidden)
+                for lv in self.levels
+                if lv.combine.enabled
+            ),
+            default=0,
+        )
         self._row_ids: dict[int, torch.Tensor] = {}
 
     def _buffer(
@@ -1272,9 +1423,12 @@ class FFNDeltaState:
             store[stage] = buf
         return buf
 
-    def receive(self, stage: int, meta: torch.Tensor) -> None:
-        """The words (int32, one per received row) of the stage's next rows."""
+    def receive(self, stage: int, meta: torch.Tensor, level: int | None = None) -> None:
+        """The words (int32, one per received row) of the stage's next rows
+        and the level they were sent with (default: ``decode``'s)."""
         self._meta[stage] = meta
+        if level is not None:
+            self._recv_level[stage] = level
 
     def decode(
         self,
@@ -1284,15 +1438,22 @@ class FFNDeltaState:
         norm_into: Callable[[torch.Tensor, torch.Tensor], object],
         out_rows: int,
         dtype: torch.dtype,
+        level: int | None = None,
     ) -> torch.Tensor:
         """Rebuild the received rows (``data`` uint8 flat bytes, the words from
         ``receive``) and return the experts' input with ``out_rows`` >= rows
         (the experts kernel's row count; rows past the received ones hold
         finite values of earlier layers, masked by the launch's expert ids
         like the plain path's fixed-size buffers). ``norm_into(out, h)``
-        writes ``Norm(h)`` into ``out``."""
+        writes ``Norm(h)`` into ``out``. ``level``: the level the rows were
+        sent with (from the sender's notification; default: the one given to
+        ``receive``, else 0)."""
+        stored = self._recv_level.pop(stage, 0)
+        level = stored if level is None else level
         pos = self.layers.position(layer_idx)
         self._pos[stage] = pos
+        self._level[stage] = level
+        cfg = self.levels[level].dispatch
         if pos == 0 and stage in self._err:
             # A new forward: no residual is carried over from the last one.
             self._err[stage].zero_()
@@ -1310,7 +1471,7 @@ class FFNDeltaState:
             self._rows[stage] = meta.new_empty(0, dtype=torch.int64)
             return x[:out_rows]
         offsets = None
-        fixed = self._fixed[pos]
+        fixed = self._fixed_levels[level][pos]
         if not fixed:
             if self._table is None:
                 self._table = row_bytes_table(self.hidden, device)
@@ -1328,10 +1489,10 @@ class FFNDeltaState:
             "rows_out": rows,
             "max_tokens": self.max_tokens,
             "row_size": fixed,
-            "nvfp4": self.cfg.layer_uses_nvfp4(pos),
+            "nvfp4": cfg.layer_uses_nvfp4(pos),
         }
         state = None
-        if self.cfg.stateful:
+        if cfg.stateful:
             state = self._state.get(stage)
             if state is None:
                 state = torch.zeros(
@@ -1341,34 +1502,38 @@ class FFNDeltaState:
                     device=device,
                 )
                 self._state[stage] = state
-        if self.cfg.sends_x:
-            decode_rows(self.cfg, data, meta, offsets, None, state, x[:n], **kw)
+        if cfg.sends_x:
+            decode_rows(cfg, data, meta, offsets, None, state, x[:n], **kw)
             return x[:out_rows]
         h = self._buffer(self._h, stage, n, device, dtype)[:n]
-        decode_rows(self.cfg, data, meta, offsets, None, state, h, **kw)
+        decode_rows(cfg, data, meta, offsets, None, state, h, **kw)
         norm_into(x[:n], h)
         return x[:out_rows]
 
     def after_experts(self, stage: int, output: torch.Tensor) -> None:
         """Take the partial sums returned for this layer (its first rows):
-        compress them (combine compression) and add what the Attention side
-        will get to the states."""
+        compress them (combine compression of the rows' level) and add what
+        the Attention side will get to the states. A level without combine
+        compression leaves the error feedback residuals for the next
+        compressed layer."""
         rows = self._rows[stage]
         n = int(rows.shape[0])
         returned = output[:n]
-        if self.combine.enabled:
+        level = self.levels[self._level.get(stage, 0)]
+        combine = level.combine
+        if combine.enabled:
             device = output.device
             capacity = self.num_attn * self.max_tokens
             data = self._cbytes.get(stage)
             if data is None:
                 data = torch.empty(
-                    capacity * self.combine.max_row_bytes(self.hidden),
+                    capacity * self._combine_capacity,
                     dtype=torch.uint8,
                     device=device,
                 )
                 self._cbytes[stage] = data
             err = None
-            if self.combine.ef:
+            if combine.ef:
                 err = self._err.get(stage)
                 if err is None:
                     err = torch.zeros(
@@ -1376,7 +1541,7 @@ class FFNDeltaState:
                     )
                     self._err[stage] = err
             deq = self._buffer(self._deq, stage, capacity, device, torch.float32)[:n]
-            code = self.combine.code_at(self._pos[stage], self.layers.count)
+            code = combine.code_at(self._pos[stage], self.layers.count)
             encode_combine(
                 code,
                 returned,
@@ -1384,19 +1549,25 @@ class FFNDeltaState:
                 err,
                 data,
                 deq,
-                nvfp4_pass=self.combine.nvfp4_pass,
-                hardware_e4m3=self.combine.hardware_e4m3,
+                nvfp4_pass=combine.nvfp4_pass,
+                hardware_e4m3=combine.hardware_e4m3,
             )
             self._crows[stage] = n
             returned = deq
-        if self.cfg.stateful and n:
+        if level.dispatch.stateful and n:
             self._state[stage].index_add_(0, rows, returned.float(), alpha=self.scale)
 
     def combine_row_bytes(self, stage: int) -> int:
-        """Bytes of a compressed combine row of the stage's last layer."""
-        return self.combine.row_bytes_at(
-            self._pos[stage], self.layers.count, self.hidden
-        )
+        """Bytes of a compressed combine row of the stage's last layer (0 when
+        its level returns plain rows)."""
+        combine = self.levels[self._level.get(stage, 0)].combine
+        if not combine.enabled:
+            return 0
+        return combine.row_bytes_at(self._pos[stage], self.layers.count, self.hidden)
+
+    def level_of(self, stage: int) -> int:
+        """[theseus p2p_nixl adaptive] Level of the stage's last layer."""
+        return self._level.get(stage, 0)
 
     def combine_bytes(self, stage: int, num_rows: int) -> torch.Tensor:
         """The compressed partial sums of the stage's last layer (uint8 flat,

@@ -38,6 +38,7 @@ from afd_plugin.delta_dispatch import (
     CombineConfig,
     DeltaDispatchConfig,
     FFNDeltaState,
+    format_levels_from_vllm_config,
 )
 from afd_plugin.model_executor.models import get_afd_metadata_from_forward_context
 from afd_plugin.model_executor.models.routed_moe import (
@@ -124,7 +125,8 @@ def delta_dispatch_configs(
     combine compression needs delta dispatch (its rows carry the tokens)."""
     delta = DeltaDispatchConfig.from_vllm_config(vllm_config)
     combine = CombineConfig.from_vllm_config(vllm_config)
-    if combine.enabled and not delta.enabled:
+    levels = format_levels_from_vllm_config(vllm_config)
+    if any(lv.combine.enabled and not lv.dispatch.enabled for lv in levels):
         raise ValueError(
             "combine compression needs delta dispatch (mode full_bf16 sends "
             "the same bf16 x as off)"
@@ -1027,6 +1029,9 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
         ]
         scale = getattr(self.config, "routed_scaling_factor", 1.0)
         max_tokens = int(vllm_config.scheduler_config.max_num_batched_tokens)
+        # The formats the connector may switch between (level 0: delta /
+        # combine).
+        levels = format_levels_from_vllm_config(vllm_config)
         if afd_config.role == "attention":
             state = AttentionDeltaState(
                 delta,
@@ -1036,6 +1041,7 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
                 max_tokens=max_tokens,
                 hidden=self.config.hidden_size,
                 combine=combine,
+                levels=levels,
             )
             for idx in layers:
                 layer = self.layers[idx]
@@ -1056,6 +1062,7 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
                 num_attn=int(afd_config.num_attention_ranks),
                 max_tokens=max_tokens,
                 combine=combine,
+                levels=levels,
             )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
