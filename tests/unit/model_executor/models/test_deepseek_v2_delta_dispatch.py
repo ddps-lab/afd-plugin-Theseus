@@ -886,6 +886,8 @@ def _host_connector(nixl_routed, *, role_rank: int, max_tokens: int):
         None,
     )
     conn._peer_agents, conn._peer_regions = {}, {}
+    conn._delta_level = {}
+    conn.combine = adapter.CombineConfig()
     return conn
 
 
@@ -980,9 +982,12 @@ def test_nixl_dispatch_notification_carries_the_byte_count():
     conn._peer_agents = {1: "attn-0", 2: "attn-1"}
     # Delta dispatch: row count and byte count of the stage's rows.
     conn.agent.inbox = {"attn-0": [b"d7:3:5248"], "attn-1": [b"c7:1", b"d7:0:0"]}
-    assert conn._wait_counts(b"d7:", [1, 2]) == {1: (3, 5248), 2: (0, 0)}
+    assert conn._wait_counts(b"d7:", [1, 2]) == {1: (3, 5248, None), 2: (0, 0, None)}
     conn.agent.inbox = {"attn-0": [b"d8:5"], "attn-1": [b"d8:2"]}
-    assert conn._wait_counts(b"d8:", [1, 2]) == {1: (5, None), 2: (2, None)}
+    assert conn._wait_counts(b"d8:", [1, 2]) == {
+        1: (5, None, None),
+        2: (2, None, None),
+    }
 
 
 @pytest.mark.parametrize(

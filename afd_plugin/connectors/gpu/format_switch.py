@@ -1,0 +1,349 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""Switch the dispatch format while a server runs.
+
+A run lists the formats it may send with as levels (``p2p_delta.format_levels``,
+most accurate first). Before every MoE layer's dispatch, each rank asks its
+``FormatSwitch`` for the level; the receivers learn it from the dispatch
+notification and return the combine in the same level, so the choice can
+change from one MoE layer to the next, within a step or between steps.
+
+The choice comes from a rule. The settings (the extra config's ``switch``
+mapping) name the rule and its values; a control file, when given, holds
+the same keys and overrides them: it is checked before every dispatch and
+read again whenever it changes, so an edit (by a person or a script) applies
+from the next MoE layer on. A control file that does not parse keeps the last
+settings (the error is logged once per version of the file).
+
+Keys:
+
+* ``rule``: ``fixed`` (default), ``cycle_step``, ``cycle_layer``,
+  ``layer_budget`` or ``<module>:<function>``.
+* ``level``: the level of ``fixed`` (a name or an index, default 0).
+* ``layers``: ``{MoE layer position: level}``, per-layer levels of ``fixed``.
+* ``target_ms``: ``layer_budget``'s limit of a dispatch's time on the link.
+* ``mbit`` / ``burst``: a new software link rate / bucket size (link_pacer),
+  control file only.
+* ``control``: the control file's path (settings only).
+* ``log_s``: seconds between live report lines (default 1, 0: none) and
+  ``log_path``: a path prefix for the same lines as TSV
+  (``<log_path>.rank<r>.tsv``), settings only.
+
+Rules:
+
+* ``fixed``: ``layers`` [position], else ``level``.
+* ``cycle_step``: step % levels (every step a different level).
+* ``cycle_layer``: (step + MoE layer position) % levels (switching inside a
+  step).
+* ``layer_budget``: the most accurate level whose rows fit: the link's
+  backlog + the dispatch's bytes / rate <= ``target_ms`` (the least accurate
+  one when none fits). Needs the software link limit.
+* ``<module>:<function>``: ``function(ctx: SwitchContext) -> int`` (a level
+  index), imported once.
+
+A step starts at the first MoE layer of a forward (position 0) of the first
+micro-batch seen there again.
+
+The vLLM fork keeps a copy of this module for the aggregated ``p2p_nixl``
+engine (``vllm/distributed/device_communicators/format_switch.py``); keep the
+two copies in step. Here the Attention ranks pick the levels (the NIXL routed
+connector).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib
+import json
+import os
+import time
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+from vllm.logger import init_logger
+
+# Under the vllm logger, as the connector's, so the lines reach the server log.
+logger = init_logger(f"vllm.{__name__}")
+
+RULES = ("fixed", "cycle_step", "cycle_layer", "layer_budget")
+KEYS = {"rule", "level", "layers", "target_ms", "mbit", "burst"}
+SETTINGS_ONLY = {"control", "log_s", "log_path"}
+CONTROL_ONLY = {"mbit", "burst"}
+NS_PER_MS = 1_000_000
+NS_PER_S = 1_000_000_000
+# How long after its last change the control file is still read on every
+# check (see _poll_control).
+RECENT_NS = 50 * NS_PER_MS
+
+
+@dataclasses.dataclass
+class SwitchContext:
+    """What a rule sees for one dispatch."""
+
+    step: int
+    layer_pos: int
+    stage: int
+    names: list[str]
+    # Bytes of the dispatch at every level (computed on first use).
+    level_bytes: Callable[[], list[int]]
+    # Software link: bytes per ms (None: no limit) and backlog in ms.
+    rate_bytes_per_ms: float | None
+    backlog_ms: float
+    settings: dict[str, Any]
+
+
+class FormatSwitch:
+    """Picks the level of each dispatch of one rank (see the module
+    docstring). ``pacer``: the rank's software link limit (``LinkPacer``) or
+    None."""
+
+    def __init__(
+        self,
+        names: Sequence[str],
+        settings: Mapping[str, Any] | None,
+        pacer: Any,
+        rank: int,
+    ) -> None:
+        self.names = list(names)
+        self.pacer = pacer
+        self.rank = rank
+        raw = dict(settings or {})
+        unknown = set(raw) - KEYS - SETTINGS_ONLY
+        if unknown:
+            raise ValueError(f"switch: unknown keys {sorted(unknown)}")
+        self.control = raw.pop("control", None)
+        self.log_ns = int(float(raw.pop("log_s", 1.0)) * NS_PER_S)
+        log_path = raw.pop("log_path", None)
+        if CONTROL_ONLY & set(raw):
+            raise ValueError(
+                "switch: mbit / burst go in the control file; the starting "
+                "link limit comes from the link_pacer environment"
+            )
+        self._base = self._checked(raw)
+        self._settings = dict(self._base)
+        self._rule = self._make_rule(self._settings)
+        self._file_key: tuple[int, int, int] | None = None
+        self._file_text: str | None = None
+        self.step = 0
+        self._step_stages: set[int] = set()
+        self.level = 0
+        # Live report: dispatches per level and bytes since the last line.
+        self._window_start = time.monotonic_ns()
+        self._counts = [0] * len(self.names)
+        self._pacer_mark = self._pacer_totals()
+        self._tsv = None
+        if log_path:
+            path = f"{log_path}.rank{rank}.tsv"
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            self._tsv = open(path, "w")  # noqa: SIM115 - open for the run
+            self._tsv.write(
+                "t_ns\tstep\tlevel\trule\tdispatches\tbytes\tlink_use\t"
+                "mean_delay_ms\tbacklog_ms\tmbit\n"
+            )
+        if self.control:
+            self._poll_control()
+
+    # ---------------------------------------------------------------- choice
+    def choose(
+        self,
+        layer_pos: int,
+        stage: int,
+        level_bytes: Callable[[], list[int]],
+    ) -> int:
+        """The level of this rank's dispatch of MoE layer position
+        ``layer_pos`` for micro-batch ``stage``; ``level_bytes()`` gives
+        its bytes at every level."""
+        if layer_pos == 0:
+            if stage in self._step_stages:
+                self.step += 1
+                self._step_stages.clear()
+            self._step_stages.add(stage)
+        if self.control:
+            self._poll_control()
+        now = time.monotonic_ns()
+        backlog = self.pacer.backlog_ns(now) / NS_PER_MS if self.pacer else 0.0
+        ctx = SwitchContext(
+            step=self.step,
+            layer_pos=layer_pos,
+            stage=stage,
+            names=self.names,
+            level_bytes=level_bytes,
+            rate_bytes_per_ms=self.pacer.rate * NS_PER_MS if self.pacer else None,
+            backlog_ms=backlog,
+            settings=self._settings,
+        )
+        level = int(self._rule(ctx))
+        if not 0 <= level < len(self.names):
+            raise ValueError(
+                f"switch rule {self._settings.get('rule')!r} chose level "
+                f"{level} of {len(self.names)}"
+            )
+        self.level = level
+        self._counts[level] += 1
+        if self.log_ns and now - self._window_start >= self.log_ns:
+            self._report(now)
+        return level
+
+    # ------------------------------------------------------------------ rules
+    def _level_index(self, value: Any) -> int:
+        if isinstance(value, str) and value in self.names:
+            return self.names.index(value)
+        if (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and 0 <= value < len(self.names)
+        ):
+            return value
+        raise ValueError(f"switch: unknown level {value!r} (levels {self.names})")
+
+    def _checked(self, raw: Mapping[str, Any]) -> dict[str, Any]:
+        """``raw`` with its levels as indices; raises on what cannot be used."""
+        unknown = set(raw) - KEYS
+        if unknown:
+            raise ValueError(f"switch: unknown keys {sorted(unknown)}")
+        out = dict(raw)
+        out.setdefault("rule", "fixed")
+        out["level"] = self._level_index(out.get("level", 0))
+        layers = out.get("layers") or {}
+        if not isinstance(layers, Mapping):
+            raise ValueError("switch: layers must map MoE layer positions to levels")
+        out["layers"] = {int(k): self._level_index(v) for k, v in layers.items()}
+        if out["rule"] == "layer_budget":
+            if self.pacer is None:
+                raise ValueError("switch: layer_budget needs the software link limit")
+            if float(out.get("target_ms", 0)) <= 0:
+                raise ValueError("switch: layer_budget needs target_ms > 0")
+        for key in ("mbit", "burst"):
+            if key in out and self.pacer is None:
+                raise ValueError(f"switch: {key} needs the software link limit")
+        return out
+
+    def _make_rule(self, settings: Mapping[str, Any]) -> Callable[[SwitchContext], int]:
+        rule = settings["rule"]
+        if rule == "fixed":
+            return lambda c: c.settings["layers"].get(c.layer_pos, c.settings["level"])
+        if rule == "cycle_step":
+            return lambda c: c.step % len(c.names)
+        if rule == "cycle_layer":
+            return lambda c: (c.step + c.layer_pos) % len(c.names)
+        if rule == "layer_budget":
+            return _layer_budget
+        module, sep, name = str(rule).partition(":")
+        if not sep:
+            raise ValueError(
+                f"switch: unknown rule {rule!r} ({RULES} or module:function)"
+            )
+        return getattr(importlib.import_module(module), name)
+
+    # ----------------------------------------------------------- control file
+    def _poll_control(self) -> None:
+        try:
+            st = os.stat(self.control)
+        except OSError:
+            return
+        key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        # The kernel stamps modification times from a coarse clock: two
+        # edits of one size within a tick keep the key, so a file changed
+        # within the last RECENT_NS is read and compared every time.
+        recent = time.time_ns() - st.st_mtime_ns < RECENT_NS
+        if key == self._file_key and not recent:
+            return
+        try:
+            with open(self.control) as f:
+                text = f.read()
+        except OSError:
+            return
+        if text == self._file_text:
+            self._file_key = key
+            return
+        self._file_key, self._file_text = key, text
+        try:
+            raw = json.loads(text)
+            if not isinstance(raw, Mapping):
+                raise ValueError("the control file must hold a JSON object")
+            settings = self._checked({**self._base, **raw})
+            rule = self._make_rule(settings)
+        except Exception as e:  # noqa: BLE001 - keep serving with the last settings
+            logger.warning(
+                "format switch rank %d: control file %s not applied (%s)",
+                self.rank,
+                self.control,
+                e,
+            )
+            return
+        if self.pacer is not None and ("mbit" in raw or "burst" in raw):
+            self.pacer.set_rate(
+                float(settings.get("mbit", self.pacer.mbit)),
+                int(settings["burst"]) if "burst" in settings else None,
+            )
+        self._settings, self._rule = settings, rule
+        logger.info(
+            "format switch rank %d: control file %s applied at step %d: %s",
+            self.rank,
+            self.control,
+            self.step,
+            {k: v for k, v in settings.items() if k in raw},
+        )
+
+    # ------------------------------------------------------------ live report
+    def _pacer_totals(self) -> tuple[int, int, int]:
+        if self.pacer is None:
+            return (0, 0, 0)
+        return (self.pacer.sent_bytes, self.pacer.sends, self.pacer.delay_ns)
+
+    def _report(self, now: int) -> None:
+        window = max(now - self._window_start, 1)
+        totals = self._pacer_totals()
+        sent, sends, delay = (
+            a - b for a, b in zip(totals, self._pacer_mark, strict=True)
+        )
+        counts = ", ".join(
+            f"{name} {n}" for name, n in zip(self.names, self._counts, strict=True) if n
+        )
+        mbit = self.pacer.mbit if self.pacer else 0.0
+        use = sent / (self.pacer.rate * window) if self.pacer else 0.0
+        mean_delay = delay / max(sends, 1) / NS_PER_MS
+        backlog = self.pacer.backlog_ns(now) / NS_PER_MS if self.pacer else 0.0
+        rule = self._settings["rule"]
+        logger.info(
+            "format switch rank %d: step %d, level %s (%s), last %.1f s: "
+            "dispatches %s; sent %.2f MB, link use %.3f of %g Mbit, "
+            "mean delay %.2f ms, backlog %.2f ms",
+            self.rank,
+            self.step,
+            self.names[self.level],
+            rule,
+            window / NS_PER_S,
+            counts or "none",
+            sent / 1e6,
+            use,
+            mbit,
+            mean_delay,
+            backlog,
+        )
+        if self._tsv is not None:
+            per_level = json.dumps(dict(zip(self.names, self._counts, strict=True)))
+            self._tsv.write(
+                f"{now}\t{self.step}\t{self.names[self.level]}\t{rule}\t"
+                f"{per_level}\t{sent}\t{use:.4f}\t{mean_delay:.4f}\t"
+                f"{backlog:.4f}\t{mbit:g}\n"
+            )
+            self._tsv.flush()
+        self._window_start = now
+        self._counts = [0] * len(self.names)
+        self._pacer_mark = totals
+
+
+def _layer_budget(ctx: SwitchContext) -> int:
+    """The most accurate level whose bytes leave the link within
+    ``target_ms`` (backlog included), else the least accurate one."""
+    assert ctx.rate_bytes_per_ms is not None
+    room = float(ctx.settings["target_ms"]) - ctx.backlog_ms
+    sizes = ctx.level_bytes()
+    for level, nbytes in enumerate(sizes):
+        if nbytes / ctx.rate_bytes_per_ms <= room:
+            return level
+    return len(sizes) - 1
+
+
+__all__ = ["FormatSwitch", "SwitchContext"]
