@@ -22,6 +22,8 @@ Keys:
 * ``level``: the level of ``fixed`` (a name or an index, default 0).
 * ``layers``: ``{MoE layer position: level}``, per-layer levels of ``fixed``.
 * ``target_ms``: ``layer_budget``'s limit of a dispatch's time on the link.
+* ``raise_steps``: ``kv_slo``'s steps in a row before it wants one level
+  more accurate (default 8).
 * ``mbit`` / ``burst``: a new software link rate / bucket size (link_pacer),
   control file only.
 * ``control``: the control file's path (settings only).
@@ -44,7 +46,11 @@ Rules:
   ``knobs`` policy) than in the level of the step before, per the rows of
   that step (``on_combine``); the least accurate one when none is. The FFN
   ranks return the least accurate level wanted (``on_agreed``), which every
-  rank uses for all MoE layers of its next step. It only lowers the level.
+  rank uses for all MoE layers of its next step. A rank wants one level more
+  accurate once the KV pull's case 1 (its deadlines fit in the room) held
+  ``raise_steps`` steps in a row without a cut and the room less the partial
+  sums that level adds (per the step before's rows) still holds what the
+  deadlines need.
 * ``<module>:<function>``: ``function(ctx: SwitchContext) -> int`` (a level
   index), imported once.
 
@@ -73,7 +79,7 @@ from vllm.logger import init_logger
 logger = init_logger(f"vllm.{__name__}")
 
 RULES = ("fixed", "cycle_step", "cycle_layer", "layer_budget", "kv_slo")
-KEYS = {"rule", "level", "layers", "target_ms", "mbit", "burst"}
+KEYS = {"rule", "level", "layers", "target_ms", "mbit", "burst", "raise_steps"}
 SETTINGS_ONLY = {"control", "log_s", "log_path"}
 CONTROL_ONLY = {"mbit", "burst"}
 NS_PER_MS = 1_000_000
@@ -148,6 +154,8 @@ class FormatSwitch:
         self._kv_level = 0
         self.want = 0
         self._agreed: int | None = None
+        # kv_slo: steps in a row of case 1 without a cut.
+        self._calm = 0
         # Live report: dispatches per level and bytes since the last line.
         self._window_start = time.monotonic_ns()
         self._counts = [0] * len(self.names)
@@ -233,10 +241,28 @@ class FormatSwitch:
             self._kv_step = ctx.step
             d = self._kv_decision() if self._kv_decision is not None else None
             cut = d.cut if d is not None else 0
-            # Against the level of the step the cut was measured in, and
-            # never more accurate than this step's (it only lowers).
             level = self.level if self._agreed is None else self._agreed
-            want = max(kv_slo_level(self.level, self._combine_last, cut), level)
+            want = level
+            if cut > 0:
+                # Against the level of the step the cut was measured in, and
+                # not more accurate than this step's.
+                want = max(kv_slo_level(self.level, self._combine_last, cut), level)
+            # Case 1 without a cut in a row, counted from the first step
+            # measured in this level; it wants one level up until it is up.
+            calm = d is not None and d.case == 1 and cut <= 0
+            if level != self._kv_level:
+                self._calm = 0
+            else:
+                self._calm = self._calm + 1 if calm else 0
+            last = self._combine_last
+            if (
+                want == level > 0
+                and self._calm >= int(self._settings.get("raise_steps", 8))
+                and last is not None
+                and d is not None
+                and d.gap - (last[level - 1] - last[level]) >= d.need
+            ):
+                want = level - 1
             if want != self.want or level != self._kv_level:
                 logger.info(
                     "format switch rank %d: kv_slo step %d, cut %d bytes "
@@ -284,6 +310,8 @@ class FormatSwitch:
                 "switch: kv_slo needs the paced KV pull's knobs policy "
                 "(VLLM_NIXL_KV_PULL_PACE=knobs)"
             )
+        if int(out.get("raise_steps", 8)) < 1:
+            raise ValueError("switch: raise_steps must be 1 or more")
         if out["rule"] == "layer_budget":
             if self.pacer is None:
                 raise ValueError("switch: layer_budget needs the software link limit")
