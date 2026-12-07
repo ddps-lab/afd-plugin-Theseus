@@ -54,8 +54,11 @@ Rules:
   return the last position wanted (``on_agreed``), which every rank uses for
   its next step. A rank wants the position one back once the KV pull's case
   1 (its deadlines fit in the room) held ``raise_steps`` steps in a row
-  without a cut and the room less the partial sums that position adds (per
-  the step before's rows) still holds what the deadlines need.
+  without a cut, the room less the partial sums that position adds (per
+  the step before's rows) still holds what the deadlines need, and the TPOT
+  slack still holds those partial sums (the step stays within the TPOT
+  limit). Once a step it writes the position in use and the one it wants
+  into the decision (``position``, ``want``).
 * ``<module>:<function>``: ``function(ctx: SwitchContext) -> int`` (a level
   index), imported once.
 
@@ -309,8 +312,12 @@ class FormatSwitch:
                 and sizes is not None
                 and d is not None
                 and d.gap - (sizes[pos - 1] - sizes[pos]) >= d.need
+                and sizes[pos - 1] - sizes[pos] <= d.slack
             ):
                 want = pos - 1
+            if d is not None:
+                d.position = pos
+                d.want = want
             if want != self.want or pos != self._kv_pos:
                 logger.info(
                     "format switch rank %d: kv_slo step %d, cut %d bytes "
