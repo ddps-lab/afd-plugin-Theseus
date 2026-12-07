@@ -79,19 +79,30 @@ class FakeAgent:
 
 def test_dispatch_notifications_carry_the_level() -> None:
     connector = object.__new__(NixlRoutedAFDConnector)
+    # kv_slo appends the position the Attention rank wants.
     connector.agent = FakeAgent(
-        {"a0": [b"d3:2:100:1"], "a1": [b"d3:0:0"], "a2": [b"d3:5"]}
+        {
+            "a0": [b"d3:2:100:1"],
+            "a1": [b"d3:0:0"],
+            "a2": [b"d3:5"],
+            "a3": [b"d3:4:80:2:3"],
+        }
     )
     connector._writes = {}
     connector._pending_combines = []
     connector._notifs = {}
     connector._held_notifs = None
     connector._xferlog = None
-    connector._peer_agents = {8: "a0", 9: "a1", 10: "a2"}
+    connector._peer_agents = {8: "a0", 9: "a1", 10: "a2", 11: "a3"}
     connector._lock = threading.RLock()
     connector._sending, connector._send_error = {}, None
-    got = connector._wait_counts(b"d3:", [8, 9, 10])
-    assert got == {8: (2, 100, 1), 9: (0, 0, None), 10: (5, None, None)}
+    got = connector._wait_counts(b"d3:", [8, 9, 10, 11])
+    assert got == {
+        8: (2, 100, 1, None),
+        9: (0, 0, None, None),
+        10: (5, None, None, None),
+        11: (4, 80, 2, 3),
+    }
 
 
 def test_connector_settings_take_the_levels_and_the_switch() -> None:
