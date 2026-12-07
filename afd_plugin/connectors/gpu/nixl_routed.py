@@ -162,7 +162,7 @@ try:
     )
 except ImportError:
 
-    def _kv_inbound_gap(nbytes: int) -> None:
+    def _kv_inbound_gap(nbytes: int, lowest_nbytes: int | None = None) -> None:
         pass
 
     def _kv_inbound_poll() -> None:
@@ -1540,16 +1540,25 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             self._delta_pending.pop(stage) if self.delta_dispatch.enabled else None
         )
         row_bytes = 0
+        plain_row_bytes = self._results.shape[1] * self._results.element_size()
+        # [theseus plan22] What the rows would have been in the least accurate
+        # level, for the paced KV pull's decisions (None: no other level).
+        lowest_bytes = None
         if delta_pending is not None:
             # The rows come back in the level they were sent with.
             state, packed, sent = delta_pending
             row_bytes = state.combine_row_bytes(packed.layer_pos, packed.level)
+            if len(self.levels) > 1:
+                lowest_row = state.combine_row_bytes(
+                    packed.layer_pos, len(self.levels) - 1
+                )
+                lowest_bytes = sum(counts) * (lowest_row or plain_row_bytes)
         if row_bytes:
             # Combine compression: each FFN rank's rows are packed bytes at
             # the head of its region (the row size of this MoE layer); rebuilt
             # in fp32, they go into its states as they are, and are summed in
             # the model dtype.
-            _kv_inbound_gap(sum(counts) * row_bytes)
+            _kv_inbound_gap(sum(counts) * row_bytes, lowest_bytes)
             data = torch.empty(
                 sum(counts) * row_bytes, dtype=torch.uint8, device=self.device
             )
@@ -1573,8 +1582,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             state.after_combine(packed, sent, partials)
             back = partials.to(self._results.dtype)
         else:
-            row_bytes = self._results.shape[1] * self._results.element_size()
-            _kv_inbound_gap(sum(counts) * row_bytes)
+            row_bytes = plain_row_bytes
+            _kv_inbound_gap(sum(counts) * row_bytes, lowest_bytes)
             back = torch.empty(
                 (sum(counts), self._results.shape[1]),
                 dtype=self._results.dtype,
