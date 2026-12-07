@@ -48,6 +48,9 @@ class AFDGPUProfilerConfig:
     # When set, the profiler (and its wait/warmup/active schedule) starts at
     # the first step on which this file exists instead of at runner init.
     trigger: str | None = None
+    # Python call stacks of the CPU ops (and Python function events); for
+    # finding where Python time goes, at a much higher profiling overhead.
+    with_stack: bool = False
 
 
 def afd_gpu_profiler_config(role: AFDGPUProfilerRole) -> AFDGPUProfilerConfig:
@@ -66,6 +69,7 @@ def afd_gpu_profiler_config(role: AFDGPUProfilerRole) -> AFDGPUProfilerConfig:
         ),
         trace_dir=_env_dir(f"{prefix}_DIR", default=_DEFAULT_DIR[role]),
         trigger=os.getenv(f"{prefix}_TRIGGER") or None,
+        with_stack=_env_bool(f"{prefix}_WITH_STACK", default=False),
     )
 
 
@@ -170,7 +174,7 @@ def create_afd_gpu_profiler(
             on_trace_ready=torch.profiler.tensorboard_trace_handler(config.trace_dir),
             record_shapes=True,
             profile_memory=False,
-            with_stack=False,
+            with_stack=config.with_stack,
             # vLLM DBO runs each micro-batch on its own Python thread, started
             # per forward; by default the profiler records ops of the starting
             # thread only, so the micro-batches' ranges and ops would be missing.

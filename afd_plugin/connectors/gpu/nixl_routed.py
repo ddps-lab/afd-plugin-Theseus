@@ -68,7 +68,9 @@ and every step starts as soon as its input has arrived):
 
 Every host wait is a polling loop that also drives the posted WRITEs to
 completion, because NIXL sends the notification of a WRITE only when its
-state is checked after it finished. ``AFD_NIXL_SERIAL_WRITES=1`` makes the
+state is checked after it finished. ``AFD_NIXL_EAGER_NOTIF=1`` sends the
+notification right after the WRITE is posted instead (see the setting).
+``AFD_NIXL_SERIAL_WRITES=1`` makes the
 same loops post the WRITEs to one peer one at a time (see the setting).
 ``AFD_NIXL_SEND_THREAD=1`` posts the dispatch WRITEs (Attention) and the
 partial sums' WRITEs (FFN) from a send thread instead (see the setting).
@@ -234,6 +236,23 @@ _PROGRESS_THREAD = os.environ.get("AFD_NIXL_PROGRESS_THREAD", "1") != "0"
 # loops once that one is seen complete. Unset or 0: every WRITE is posted at
 # once (the behaviour before this setting).
 _SERIAL_WRITES = os.environ.get("AFD_NIXL_SERIAL_WRITES", "0") == "1"
+# AFD_NIXL_EAGER_NOTIF=1: post a WRITE without a notification and send the
+# notification with send_notif right after it. A notification that goes with
+# the WRITE leaves only after the flush that follows the rows has completed,
+# and over UCX's TCP transport that flush waits for the peer to acknowledge
+# every row; the acknowledgement queues behind whatever the peer is sending
+# to this side, and the notification also waits until this side checks the
+# WRITE's state. So the peer learned of the rows late, and an FFN could not
+# post its next partial sums (send buffers are reused per slot). The rows
+# and the notification travel on the one UCX endpoint to the peer, in the
+# order they were posted: checked over loopback (NIXL 1.3.1, UCX 1.21, one
+# TCP lane for RMA and active messages), the rows were always in place when
+# the notification was read, with and without the progress thread or the
+# send thread. UCX does not document this order, so check it again on a new
+# transport. The WRITE is still checked until complete before its send
+# buffer is reused. Unset or 0: the notification goes with the WRITE (the
+# behaviour before this setting).
+_EAGER_NOTIF = os.environ.get("AFD_NIXL_EAGER_NOTIF", "0") == "1"
 
 # AFD_NIXL_WAITLOG=<path prefix>: every _wait_until call appends (start, duration,
 # kind) to <prefix>.<pid>.bin as three little-endian int64 (wall-clock ns, ns,
@@ -730,7 +749,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         logger.info(
             "NIXL routed AFD connector ready: role=%s world_rank=%d peers=%s "
             "region_rows=%d slots=%d backend=%s progress_thread=%s "
-            "serial_writes=%s send_thread=%s host_gather=%s",
+            "serial_writes=%s eager_notif=%s send_thread=%s host_gather=%s",
             self.afd_config.role,
             self.world_rank,
             list(self._peer_agents),
@@ -739,6 +758,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             NIXL_BACKEND,
             _PROGRESS_THREAD,
             _SERIAL_WRITES,
+            _EAGER_NOTIF,
             _SEND_THREAD,
             _HOST_GATHER,
         )
@@ -885,16 +905,19 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             self.agent.get_xfer_descs(write.src, NIXL_MEM_TYPE),
             self.agent.get_xfer_descs(write.dst, NIXL_MEM_TYPE),
             self._peer_agents[write.peer],
-            write.notif,
+            b"" if _EAGER_NOTIF else write.notif,
         )
         state = self.agent.transfer(handle)
+        if _EAGER_NOTIF and state != XFER_FAILED:
+            self.agent.send_notif(self._peer_agents[write.peer], write.notif)
         notif = write.notif.decode()
         _mark(f"afd_nixl.write_post[{write.slot}:{notif}:{write.peer}]")
         if state == XFER_FAILED:
             raise RuntimeError(f"NIXL WRITE to world rank {write.peer} failed to post")
         self._writes.setdefault(write.slot, []).append(handle)
         # A WRITE that completed at the post has sent its notification already
-        # (NIXL sends it there), so it holds nothing back.
+        # (NIXL sends it there; AFD_NIXL_EAGER_NOTIF: just above), so it holds
+        # nothing back.
         if _SERIAL_WRITES and state != XFER_DONE:
             self._active_write[write.peer] = handle
         return state

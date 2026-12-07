@@ -187,6 +187,7 @@ def routed_moe_forward(
     shared_experts: nn.Module | None,
     routed_scaling_factor: float,
     tp_size: int,
+    topk: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Attention-side MoE forward for the routed path.
 
@@ -197,12 +198,16 @@ def routed_moe_forward(
     """
     num_tokens, hidden_dim = hidden_states.shape
     local = sequence_parallel_chunk(hidden_states) if tp_size > 1 else hidden_states
-    router_logits, _ = gate(local)
-    topk_weights, topk_ids = router.select_experts(
-        hidden_states=local,
-        router_logits=router_logits,
-        topk_indices_dtype=torch.int32,
-    )
+    if topk is None:
+        router_logits, _ = gate(local)
+        topk_weights, topk_ids = router.select_experts(
+            hidden_states=local,
+            router_logits=router_logits,
+            topk_indices_dtype=torch.int32,
+        )
+    else:
+        # Already routed by the caller (the Attention layer's CUDA graph).
+        topk_weights, topk_ids = topk
     shared_fn = None
     if shared_experts is not None:
         shared_fn = lambda: shared_experts(hidden_states)  # noqa: E731
