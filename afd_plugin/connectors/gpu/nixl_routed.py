@@ -580,6 +580,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._switch: FormatSwitch | None = None
         self._switch_settings = switch_settings_from_vllm_config(vllm_config)
         self._delta_level: dict[int, int] = {}
+        # [theseus plan22] MoE layer position -> combine row bytes per level.
+        self._combine_level_rows: dict[int, list[int]] = {}
 
     # ---------------------------------------------------------------- debug
     def _dbg(self, fmt: str, *args: Any) -> None:
@@ -1541,18 +1543,28 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         )
         row_bytes = 0
         plain_row_bytes = self._results.shape[1] * self._results.element_size()
-        # [theseus plan22] What the rows would have been in the least accurate
-        # level, for the paced KV pull's decisions (None: no other level).
+        # [theseus plan22] With the kv_slo rule: the rows' bytes at every level
+        # for the rule, and in the least accurate one for the paced KV pull's
+        # decisions (None: the format does not follow the KV pull).
         lowest_bytes = None
         if delta_pending is not None:
             # The rows come back in the level they were sent with.
             state, packed, sent = delta_pending
             row_bytes = state.combine_row_bytes(packed.layer_pos, packed.level)
-            if len(self.levels) > 1:
-                lowest_row = state.combine_row_bytes(
-                    packed.layer_pos, len(self.levels) - 1
-                )
-                lowest_bytes = sum(counts) * (lowest_row or plain_row_bytes)
+            switch = self.__dict__.get("_switch")
+            if switch is not None and switch.wants_combine:
+                sizes = self._combine_level_rows.get(packed.layer_pos)
+                if sizes is None:
+                    sizes = [
+                        state.combine_row_bytes(packed.layer_pos, level)
+                        or plain_row_bytes
+                        for level in range(len(self.levels))
+                    ]
+                    self._combine_level_rows[packed.layer_pos] = sizes
+                rows = sum(counts)
+                level_bytes = [rows * size for size in sizes]
+                switch.on_combine(level_bytes)
+                lowest_bytes = level_bytes[-1]
         if row_bytes:
             # Combine compression: each FFN rank's rows are packed bytes at
             # the head of its region (the row size of this MoE layer); rebuilt

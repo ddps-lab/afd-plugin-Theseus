@@ -18,7 +18,7 @@ settings (the error is logged once per version of the file).
 Keys:
 
 * ``rule``: ``fixed`` (default), ``cycle_step``, ``cycle_layer``,
-  ``layer_budget`` or ``<module>:<function>``.
+  ``layer_budget``, ``kv_slo`` or ``<module>:<function>``.
 * ``level``: the level of ``fixed`` (a name or an index, default 0).
 * ``layers``: ``{MoE layer position: level}``, per-layer levels of ``fixed``.
 * ``target_ms``: ``layer_budget``'s limit of a dispatch's time on the link.
@@ -38,6 +38,12 @@ Rules:
 * ``layer_budget``: the most accurate level whose rows fit: the link's
   backlog + the dispatch's bytes / rate <= ``target_ms`` (the least accurate
   one when none fits). Needs the software link limit.
+* ``kv_slo`` ([theseus plan22]): once a step, for all its MoE layers, the
+  most accurate level, no more accurate than the step before, whose partial
+  sums are smaller by the paced KV pull's ``cut`` (``pull_pacer.decision()``,
+  the ``knobs`` policy) than in the level of the step before, per the rows of
+  that step (``on_combine``); the least accurate one when none is. It only
+  lowers the level.
 * ``<module>:<function>``: ``function(ctx: SwitchContext) -> int`` (a level
   index), imported once.
 
@@ -65,7 +71,7 @@ from vllm.logger import init_logger
 # Under the vllm logger, as the connector's, so the lines reach the server log.
 logger = init_logger(f"vllm.{__name__}")
 
-RULES = ("fixed", "cycle_step", "cycle_layer", "layer_budget")
+RULES = ("fixed", "cycle_step", "cycle_layer", "layer_budget", "kv_slo")
 KEYS = {"rule", "level", "layers", "target_ms", "mbit", "burst"}
 SETTINGS_ONLY = {"control", "log_s", "log_path"}
 CONTROL_ONLY = {"mbit", "burst"}
@@ -119,6 +125,8 @@ class FormatSwitch:
                 "switch: mbit / burst go in the control file; the starting "
                 "link limit comes from the link_pacer environment"
             )
+        # kv_slo: the paced KV pull's decision (set by _make_rule).
+        self._kv_decision: Callable[[], Any] | None = None
         self._base = self._checked(raw)
         self._settings = dict(self._base)
         self._rule = self._make_rule(self._settings)
@@ -127,6 +135,12 @@ class FormatSwitch:
         self.step = 0
         self._step_stages: set[int] = set()
         self.level = 0
+        # kv_slo: the partial sums' bytes at every level, of the step so far
+        # and of the step before (None: not yet), and the step's level.
+        self._combine_now = [0] * len(self.names)
+        self._combine_last: list[int] | None = None
+        self._kv_step = -1
+        self._kv_level = 0
         # Live report: dispatches per level and bytes since the last line.
         self._window_start = time.monotonic_ns()
         self._counts = [0] * len(self.names)
@@ -157,6 +171,9 @@ class FormatSwitch:
             if stage in self._step_stages:
                 self.step += 1
                 self._step_stages.clear()
+                if self.wants_combine and any(self._combine_now):
+                    self._combine_last = self._combine_now
+                    self._combine_now = [0] * len(self.names)
             self._step_stages.add(stage)
         if self.control:
             self._poll_control()
@@ -184,7 +201,39 @@ class FormatSwitch:
             self._report(now)
         return level
 
+    @property
+    def wants_combine(self) -> bool:
+        """Whether the rule needs ``on_combine``."""
+        return self._settings["rule"] == "kv_slo"
+
+    def on_combine(self, level_bytes: Sequence[int]) -> None:
+        """Partial sums just received; ``level_bytes``: their bytes at every
+        level."""
+        now = self._combine_now
+        for level, nbytes in enumerate(level_bytes):
+            now[level] += nbytes
+
     # ------------------------------------------------------------------ rules
+    def _kv_slo(self, ctx: SwitchContext) -> int:
+        if ctx.step != self._kv_step:
+            self._kv_step = ctx.step
+            d = self._kv_decision() if self._kv_decision is not None else None
+            cut = d.cut if d is not None else 0
+            level = kv_slo_level(self.level, self._combine_last, cut)
+            if level != self._kv_level:
+                logger.info(
+                    "format switch rank %d: kv_slo step %d, cut %d bytes "
+                    "(decision %d), level %s -> %s",
+                    self.rank,
+                    ctx.step,
+                    cut,
+                    d.steps if d is not None else -1,
+                    self.names[self._kv_level],
+                    self.names[level],
+                )
+            self._kv_level = level
+        return self._kv_level
+
     def _level_index(self, value: Any) -> int:
         if isinstance(value, str) and value in self.names:
             return self.names.index(value)
@@ -208,6 +257,14 @@ class FormatSwitch:
         if not isinstance(layers, Mapping):
             raise ValueError("switch: layers must map MoE layer positions to levels")
         out["layers"] = {int(k): self._level_index(v) for k, v in layers.items()}
+        if (
+            out["rule"] == "kv_slo"
+            and os.environ.get("VLLM_NIXL_KV_PULL_PACE", "").split(":")[0] != "knobs"
+        ):
+            raise ValueError(
+                "switch: kv_slo needs the paced KV pull's knobs policy "
+                "(VLLM_NIXL_KV_PULL_PACE=knobs)"
+            )
         if out["rule"] == "layer_budget":
             if self.pacer is None:
                 raise ValueError("switch: layer_budget needs the software link limit")
@@ -228,6 +285,14 @@ class FormatSwitch:
             return lambda c: (c.step + c.layer_pos) % len(c.names)
         if rule == "layer_budget":
             return _layer_budget
+        if rule == "kv_slo":
+            # Imported here: the KV connector's package imports much more.
+            from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_pacer import (
+                decision,
+            )
+
+            self._kv_decision = decision
+            return self._kv_slo
         module, sep, name = str(rule).partition(":")
         if not sep:
             raise ValueError(
@@ -334,6 +399,18 @@ class FormatSwitch:
         self._pacer_mark = totals
 
 
+def kv_slo_level(last: int, combine: Sequence[int] | None, cut: int) -> int:
+    """The most accurate level from ``last`` on whose bytes (``combine``: per
+    level, of the step before) are ``cut`` below those of ``last``, else the
+    least accurate one; ``last`` when nothing is to cut or nothing is known."""
+    if cut <= 0 or not combine or combine[last] <= 0:
+        return last
+    for level in range(last, len(combine)):
+        if combine[last] - combine[level] >= cut:
+            return level
+    return len(combine) - 1
+
+
 def _layer_budget(ctx: SwitchContext) -> int:
     """The most accurate level whose bytes leave the link within
     ``target_ms`` (backlog included), else the least accurate one."""
@@ -346,4 +423,4 @@ def _layer_budget(ctx: SwitchContext) -> int:
     return len(sizes) - 1
 
 
-__all__ = ["FormatSwitch", "SwitchContext"]
+__all__ = ["FormatSwitch", "SwitchContext", "kv_slo_level"]
