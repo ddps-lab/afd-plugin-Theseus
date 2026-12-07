@@ -181,7 +181,7 @@ from vllm.v1.worker.ubatching import (
 from afd_plugin.config import AFDConfig
 from afd_plugin.connectors.base import ConnectorExtraInfo
 from afd_plugin.connectors.gpu import link_pacer
-from afd_plugin.connectors.gpu.format_switch import FormatSwitch
+from afd_plugin.connectors.gpu.format_switch import FormatSwitch, switch_positions
 from afd_plugin.connectors.gpu.routed import (
     _IDS_DTYPE,
     _WEIGHTS_DTYPE,
@@ -464,15 +464,15 @@ class _SendThread:
                         del connector._sending[slot]
 
 
-def agreed_level(wants: list[int | None], num_levels: int) -> int | None:
-    """[theseus plan22] The level the FFN ranks return with a stage's
-    partial sums: the least accurate one the Attention ranks want (kv_slo),
-    None when none sends one."""
+def agreed_level(wants: list[int | None], positions: int) -> int | None:
+    """[theseus plan22] The kv_slo position (a level, or a count of
+    ``layer_order`` entries) the FFN ranks return with a stage's partial
+    sums: the last one the Attention ranks want, None when none sends one."""
     known = [want for want in wants if want is not None]
     if not known:
         return None
-    if len(known) < len(wants) or not 0 <= min(known) <= max(known) < num_levels:
-        raise RuntimeError(f"wanted levels {wants} of {num_levels}")
+    if len(known) < len(wants) or not 0 <= min(known) <= max(known) < positions:
+        raise RuntimeError(f"wanted positions {wants} of {positions}")
     return max(known)
 
 
@@ -592,8 +592,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._switch: FormatSwitch | None = None
         self._switch_settings = switch_settings_from_vllm_config(vllm_config)
         self._delta_level: dict[int, int] = {}
-        # [theseus plan22] FFN: plan seq -> level agreed for kv_slo.
+        # [theseus plan22] FFN: plan seq -> position agreed for kv_slo, and
+        # how many positions there are (None: not yet read).
         self._agreed: dict[int, int] = {}
+        self._kv_slo_positions: int | None = None
         # [theseus plan22] MoE layer position -> combine row bytes per level.
         self._combine_level_rows: dict[int, list[int]] = {}
 
@@ -1513,7 +1515,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     if switch is not None:
                         notif += f":{level}".encode()
                         if switch.wants_combine:
-                            # [theseus plan22] kv_slo: the level it wants.
+                            # [theseus plan22] kv_slo: the position it wants.
                             notif += f":{switch.want}".encode()
                     if count:
                         spans = [(send_bytes.data_ptr() + byte_offset, nbytes)] + [
@@ -1572,7 +1574,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._dbg("A wait combine stage=%d seq=%d", stage, plan.seq)
         with _profile_range(f"afd_nixl.combine_wait[{stage}]"):
             notif = f"c{plan.seq}".encode()
-            # [theseus plan22] kv_slo: the FFN ranks return the agreed level.
+            # [theseus plan22] kv_slo: the FFN ranks return the agreed position.
             switch = self.__dict__.get("_switch")
             agreed: dict[int, int] | None = (
                 {} if switch is not None and switch.wants_combine else None
@@ -1613,7 +1615,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     self._combine_level_rows[packed.layer_pos] = sizes
                 rows = sum(counts)
                 level_bytes = [rows * size for size in sizes]
-                switch.on_combine(level_bytes)
+                switch.on_combine(level_bytes, packed.layer_pos)
                 lowest_bytes = level_bytes[-1]
         if row_bytes:
             # Combine compression: each FFN rank's rows are packed bytes at
@@ -1735,11 +1737,17 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             if level >= len(self.levels):
                 raise RuntimeError(f"stage {stage} seq {seq}: level {level} sent")
             self._delta_level[stage] = level
-            # [theseus plan22] kv_slo: the least accurate level wanted by the
+            # [theseus plan22] kv_slo: the last position wanted by the
             # Attention ranks, returned with the partial sums.
+            positions = self.__dict__.get("_kv_slo_positions")
+            if positions is None:
+                positions = switch_positions(
+                    self._switch_settings, [lv.name for lv in self.levels]
+                )
+                self._kv_slo_positions = positions
             agreed = agreed_level(
                 [counts[self.ffn_size + attn][3] for attn in range(self.attn_size)],
-                len(self.levels),
+                positions,
             )
             if agreed is not None:
                 self._agreed[seq] = agreed

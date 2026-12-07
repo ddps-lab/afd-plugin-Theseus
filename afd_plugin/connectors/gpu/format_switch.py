@@ -24,6 +24,10 @@ Keys:
 * ``target_ms``: ``layer_budget``'s limit of a dispatch's time on the link.
 * ``raise_steps``: ``kv_slo``'s steps in a row before it wants one level
   more accurate (default 8).
+* ``layer_order``: ``kv_slo``'s order of lowering the MoE layers, a JSON
+  file's path (or the list itself) of ``[MoE layer position, level]``
+  entries, each lowering one layer by one level (the least sensitive first),
+  settings only. Without it all MoE layers use one level.
 * ``mbit`` / ``burst``: a new software link rate / bucket size (link_pacer),
   control file only.
 * ``control``: the control file's path (settings only).
@@ -40,17 +44,18 @@ Rules:
 * ``layer_budget``: the most accurate level whose rows fit: the link's
   backlog + the dispatch's bytes / rate <= ``target_ms`` (the least accurate
   one when none fits). Needs the software link limit.
-* ``kv_slo`` ([theseus plan22]): once a step, each rank wants the most
-  accurate level, no more accurate than the step before, whose partial sums
-  are smaller by the paced KV pull's ``cut`` (``pull_pacer.decision()``, the
-  ``knobs`` policy) than in the level of the step before, per the rows of
-  that step (``on_combine``); the least accurate one when none is. The FFN
-  ranks return the least accurate level wanted (``on_agreed``), which every
-  rank uses for all MoE layers of its next step. A rank wants one level more
-  accurate once the KV pull's case 1 (its deadlines fit in the room) held
-  ``raise_steps`` steps in a row without a cut and the room less the partial
-  sums that level adds (per the step before's rows) still holds what the
-  deadlines need.
+* ``kv_slo`` ([theseus plan22]): picks a position: a level for all MoE
+  layers, or with ``layer_order`` how many of its entries apply (each MoE
+  layer at the last level they give it, else level 0). Once a step, each
+  rank wants the first position, not before the step before's, whose partial
+  sums are smaller by the paced KV pull's ``cut`` (``pull_pacer.decision()``,
+  the ``knobs`` policy) than in the position of the step before, per the rows
+  of that step (``on_combine``); the last one when none is. The FFN ranks
+  return the last position wanted (``on_agreed``), which every rank uses for
+  its next step. A rank wants the position one back once the KV pull's case
+  1 (its deadlines fit in the room) held ``raise_steps`` steps in a row
+  without a cut and the room less the partial sums that position adds (per
+  the step before's rows) still holds what the deadlines need.
 * ``<module>:<function>``: ``function(ctx: SwitchContext) -> int`` (a level
   index), imported once.
 
@@ -80,7 +85,7 @@ logger = init_logger(f"vllm.{__name__}")
 
 RULES = ("fixed", "cycle_step", "cycle_layer", "layer_budget", "kv_slo")
 KEYS = {"rule", "level", "layers", "target_ms", "mbit", "burst", "raise_steps"}
-SETTINGS_ONLY = {"control", "log_s", "log_path"}
+SETTINGS_ONLY = {"control", "log_s", "log_path", "layer_order"}
 CONTROL_ONLY = {"mbit", "burst"}
 NS_PER_MS = 1_000_000
 NS_PER_S = 1_000_000_000
@@ -127,6 +132,7 @@ class FormatSwitch:
         self.control = raw.pop("control", None)
         self.log_ns = int(float(raw.pop("log_s", 1.0)) * NS_PER_S)
         log_path = raw.pop("log_path", None)
+        order = raw.pop("layer_order", None)
         if CONTROL_ONLY & set(raw):
             raise ValueError(
                 "switch: mbit / burst go in the control file; the starting "
@@ -137,21 +143,36 @@ class FormatSwitch:
         self._base = self._checked(raw)
         self._settings = dict(self._base)
         self._rule = self._make_rule(self._settings)
+        # kv_slo: layer_order's entries and, per position, the MoE layers'
+        # levels (None: a position is the level of all MoE layers).
+        self._order: list[tuple[int, int]] | None = None
+        self._order_levels: list[dict[int, int]] = []
+        if order is not None:
+            if self._base["rule"] != "kv_slo":
+                raise ValueError("switch: layer_order needs the kv_slo rule")
+            self._order = load_layer_order(order, self.names)
+            levels: dict[int, int] = {}
+            self._order_levels.append(levels)
+            for layer_pos, level in self._order:
+                levels = {**levels, layer_pos: level}
+                self._order_levels.append(levels)
+        self.positions = len(self._order_levels) or len(self.names)
         self._file_key: tuple[int, int, int] | None = None
         self._file_text: str | None = None
         self.step = 0
         self._step_stages: set[int] = set()
         self.level = 0
-        # kv_slo: the partial sums' bytes at every level, of the step so far
-        # and of the step before (None: not yet), and the step's level. The
-        # ranks that share the FFN ranks use one level: each sends the level
-        # it wants for its step with its dispatches (``want``), the FFN ranks
-        # return the least accurate of them with the partial sums
-        # (``on_agreed``) and every rank uses it from its next step on.
-        self._combine_now = [0] * len(self.names)
-        self._combine_last: list[int] | None = None
+        # kv_slo: per MoE layer position, the partial sums' bytes at every
+        # level, of the step so far and of the step before (None: not yet),
+        # and the step's position. The ranks that share the FFN ranks use one
+        # position: each sends the position it wants for its step with its
+        # dispatches (``want``), the FFN ranks return the last of them with
+        # the partial sums (``on_agreed``) and every rank uses it from its
+        # next step on.
+        self._combine_now: dict[int, list[int]] = {}
+        self._combine_last: dict[int, list[int]] | None = None
         self._kv_step = -1
-        self._kv_level = 0
+        self._kv_pos = 0
         self.want = 0
         self._agreed: int | None = None
         # kv_slo: steps in a row of case 1 without a cut.
@@ -186,9 +207,9 @@ class FormatSwitch:
             if stage in self._step_stages:
                 self.step += 1
                 self._step_stages.clear()
-                if self.wants_combine and any(self._combine_now):
+                if self.wants_combine and any(map(any, self._combine_now.values())):
                     self._combine_last = self._combine_now
-                    self._combine_now = [0] * len(self.names)
+                    self._combine_now = {}
             self._step_stages.add(stage)
         if self.control:
             self._poll_control()
@@ -221,49 +242,76 @@ class FormatSwitch:
         """Whether the rule needs ``on_combine``."""
         return self._settings["rule"] == "kv_slo"
 
-    def on_combine(self, level_bytes: Sequence[int]) -> None:
-        """Partial sums just received; ``level_bytes``: their bytes at every
-        level."""
-        now = self._combine_now
+    def on_combine(self, level_bytes: Sequence[int], layer_pos: int) -> None:
+        """Partial sums of MoE layer position ``layer_pos`` just received;
+        ``level_bytes``: their bytes at every level."""
+        now = self._combine_now.setdefault(layer_pos, [0] * len(self.names))
         for level, nbytes in enumerate(level_bytes):
             now[level] += nbytes
 
     # ------------------------------------------------------------------ rules
-    def on_agreed(self, level: int) -> None:
-        """kv_slo: the level the FFN ranks returned with partial sums of
-        this step (every rank's ``want``, the least accurate)."""
-        if not 0 <= level < len(self.names):
-            raise ValueError(f"switch: agreed level {level} of {len(self.names)}")
-        self._agreed = level
+    def on_agreed(self, position: int) -> None:
+        """kv_slo: the position the FFN ranks returned with partial sums of
+        this step (every rank's ``want``, the last)."""
+        if not 0 <= position < self.positions:
+            raise ValueError(f"switch: agreed position {position} of {self.positions}")
+        self._agreed = position
+
+    def _position_bytes(self) -> list[int] | None:
+        """kv_slo: the step before's partial sums at every position (None:
+        not yet)."""
+        last = self._combine_last
+        if last is None:
+            return None
+        if self._order is None:
+            return [
+                sum(row[pos] for row in last.values()) for pos in range(self.positions)
+            ]
+        out = [sum(row[0] for row in last.values())]
+        for layer_pos, level in self._order:
+            row = last.get(layer_pos)
+            if row is None:
+                raise ValueError(
+                    f"switch: layer_order lowers MoE layer {layer_pos}, which "
+                    f"returned no partial sums (layers {sorted(last)})"
+                )
+            out.append(out[-1] + row[level] - row[level - 1])
+        return out
+
+    def _position_name(self, position: int) -> str:
+        if self._order is None:
+            return self.names[position]
+        levels = sorted(self._order_levels[position].items())
+        return f"{position} ({' '.join(f'{k}:{self.names[v]}' for k, v in levels)})"
 
     def _kv_slo(self, ctx: SwitchContext) -> int:
         if ctx.step != self._kv_step:
             self._kv_step = ctx.step
             d = self._kv_decision() if self._kv_decision is not None else None
             cut = d.cut if d is not None else 0
-            level = self.level if self._agreed is None else self._agreed
-            want = level
+            pos = self._kv_pos if self._agreed is None else self._agreed
+            want = pos
+            sizes = self._position_bytes()
             if cut > 0:
-                # Against the level of the step the cut was measured in, and
-                # not more accurate than this step's.
-                want = max(kv_slo_level(self.level, self._combine_last, cut), level)
+                # Against the position of the step the cut was measured in,
+                # and not before this step's.
+                want = max(kv_slo_level(self._kv_pos, sizes, cut), pos)
             # Case 1 without a cut in a row, counted from the first step
-            # measured in this level; it wants one level up until it is up.
+            # measured in this position; it wants the one back until it is.
             calm = d is not None and d.case == 1 and cut <= 0
-            if level != self._kv_level:
+            if pos != self._kv_pos:
                 self._calm = 0
             else:
                 self._calm = self._calm + 1 if calm else 0
-            last = self._combine_last
             if (
-                want == level > 0
+                want == pos > 0
                 and self._calm >= int(self._settings.get("raise_steps", 8))
-                and last is not None
+                and sizes is not None
                 and d is not None
-                and d.gap - (last[level - 1] - last[level]) >= d.need
+                and d.gap - (sizes[pos - 1] - sizes[pos]) >= d.need
             ):
-                want = level - 1
-            if want != self.want or level != self._kv_level:
+                want = pos - 1
+            if want != self.want or pos != self._kv_pos:
                 logger.info(
                     "format switch rank %d: kv_slo step %d, cut %d bytes "
                     "(decision %d), wants %s, level %s -> %s",
@@ -271,24 +319,18 @@ class FormatSwitch:
                     ctx.step,
                     cut,
                     d.steps if d is not None else -1,
-                    self.names[want],
-                    self.names[self._kv_level],
-                    self.names[level],
+                    self._position_name(want),
+                    self._position_name(self._kv_pos),
+                    self._position_name(pos),
                 )
             self.want = want
-            self._kv_level = level
-        return self._kv_level
+            self._kv_pos = pos
+        if self._order is None:
+            return self._kv_pos
+        return self._order_levels[self._kv_pos].get(ctx.layer_pos, 0)
 
     def _level_index(self, value: Any) -> int:
-        if isinstance(value, str) and value in self.names:
-            return self.names.index(value)
-        if (
-            isinstance(value, int)
-            and not isinstance(value, bool)
-            and 0 <= value < len(self.names)
-        ):
-            return value
-        raise ValueError(f"switch: unknown level {value!r} (levels {self.names})")
+        return level_index(value, self.names)
 
     def _checked(self, raw: Mapping[str, Any]) -> dict[str, Any]:
         """``raw`` with its levels as indices; raises on what cannot be used."""
@@ -447,15 +489,71 @@ class FormatSwitch:
 
 
 def kv_slo_level(last: int, combine: Sequence[int] | None, cut: int) -> int:
-    """The most accurate level from ``last`` on whose bytes (``combine``: per
-    level, of the step before) are ``cut`` below those of ``last``, else the
-    least accurate one; ``last`` when nothing is to cut or nothing is known."""
+    """The first position (a level, or a count of ``layer_order`` entries)
+    from ``last`` on whose bytes (``combine``: per position, of the step
+    before) are ``cut`` below those of ``last``, else the last one; ``last``
+    when nothing is to cut or nothing is known."""
     if cut <= 0 or not combine or combine[last] <= 0:
         return last
     for level in range(last, len(combine)):
         if combine[last] - combine[level] >= cut:
             return level
     return len(combine) - 1
+
+
+def level_index(value: Any, names: Sequence[str]) -> int:
+    """A level given by name or index, as an index into ``names``."""
+    if isinstance(value, str) and value in names:
+        return list(names).index(value)
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value < len(names)
+    ):
+        return value
+    raise ValueError(f"switch: unknown level {value!r} (levels {list(names)})")
+
+
+def load_layer_order(value: Any, names: Sequence[str]) -> list[tuple[int, int]]:
+    """``layer_order`` (a JSON file's path or the list) as (MoE layer
+    position, level index) entries; each lowers one MoE layer by one level."""
+    entries = value
+    if isinstance(value, str):
+        with open(value) as f:
+            entries = json.load(f)
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(
+            "switch: layer_order must list [MoE layer position, level] entries"
+        )
+    reached: dict[int, int] = {}
+    order = []
+    for entry in entries:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            raise ValueError(f"switch: layer_order entry {entry!r}")
+        layer_pos, level = entry[0], level_index(entry[1], names)
+        if (
+            isinstance(layer_pos, bool)
+            or not isinstance(layer_pos, int)
+            or layer_pos < 0
+        ):
+            raise ValueError(f"switch: layer_order entry {entry!r}")
+        if level != reached.get(layer_pos, 0) + 1:
+            raise ValueError(
+                f"switch: layer_order entry {entry!r} does not lower MoE layer "
+                f"{layer_pos} by one level from {names[reached.get(layer_pos, 0)]}"
+            )
+        reached[layer_pos] = level
+        order.append((layer_pos, level))
+    return order
+
+
+def switch_positions(settings: Mapping[str, Any] | None, names: Sequence[str]) -> int:
+    """How many positions ``kv_slo`` ranks may want with these settings:
+    ``layer_order``'s entries + 1, else the levels."""
+    order = (settings or {}).get("layer_order")
+    if order is None:
+        return len(names)
+    return len(load_layer_order(order, names)) + 1
 
 
 def _layer_budget(ctx: SwitchContext) -> int:
@@ -470,4 +568,11 @@ def _layer_budget(ctx: SwitchContext) -> int:
     return len(sizes) - 1
 
 
-__all__ = ["FormatSwitch", "SwitchContext", "kv_slo_level"]
+__all__ = [
+    "FormatSwitch",
+    "SwitchContext",
+    "kv_slo_level",
+    "level_index",
+    "load_layer_order",
+    "switch_positions",
+]
