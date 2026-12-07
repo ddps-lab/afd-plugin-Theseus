@@ -38,12 +38,13 @@ Rules:
 * ``layer_budget``: the most accurate level whose rows fit: the link's
   backlog + the dispatch's bytes / rate <= ``target_ms`` (the least accurate
   one when none fits). Needs the software link limit.
-* ``kv_slo`` ([theseus plan22]): once a step, for all its MoE layers, the
-  most accurate level, no more accurate than the step before, whose partial
-  sums are smaller by the paced KV pull's ``cut`` (``pull_pacer.decision()``,
-  the ``knobs`` policy) than in the level of the step before, per the rows of
-  that step (``on_combine``); the least accurate one when none is. It only
-  lowers the level.
+* ``kv_slo`` ([theseus plan22]): once a step, each rank wants the most
+  accurate level, no more accurate than the step before, whose partial sums
+  are smaller by the paced KV pull's ``cut`` (``pull_pacer.decision()``, the
+  ``knobs`` policy) than in the level of the step before, per the rows of
+  that step (``on_combine``); the least accurate one when none is. The FFN
+  ranks return the least accurate level wanted (``on_agreed``), which every
+  rank uses for all MoE layers of its next step. It only lowers the level.
 * ``<module>:<function>``: ``function(ctx: SwitchContext) -> int`` (a level
   index), imported once.
 
@@ -136,11 +137,17 @@ class FormatSwitch:
         self._step_stages: set[int] = set()
         self.level = 0
         # kv_slo: the partial sums' bytes at every level, of the step so far
-        # and of the step before (None: not yet), and the step's level.
+        # and of the step before (None: not yet), and the step's level. The
+        # ranks that share the FFN ranks use one level: each sends the level
+        # it wants for its step with its dispatches (``want``), the FFN ranks
+        # return the least accurate of them with the partial sums
+        # (``on_agreed``) and every rank uses it from its next step on.
         self._combine_now = [0] * len(self.names)
         self._combine_last: list[int] | None = None
         self._kv_step = -1
         self._kv_level = 0
+        self.want = 0
+        self._agreed: int | None = None
         # Live report: dispatches per level and bytes since the last line.
         self._window_start = time.monotonic_ns()
         self._counts = [0] * len(self.names)
@@ -214,23 +221,35 @@ class FormatSwitch:
             now[level] += nbytes
 
     # ------------------------------------------------------------------ rules
+    def on_agreed(self, level: int) -> None:
+        """kv_slo: the level the FFN ranks returned with partial sums of
+        this step (every rank's ``want``, the least accurate)."""
+        if not 0 <= level < len(self.names):
+            raise ValueError(f"switch: agreed level {level} of {len(self.names)}")
+        self._agreed = level
+
     def _kv_slo(self, ctx: SwitchContext) -> int:
         if ctx.step != self._kv_step:
             self._kv_step = ctx.step
             d = self._kv_decision() if self._kv_decision is not None else None
             cut = d.cut if d is not None else 0
-            level = kv_slo_level(self.level, self._combine_last, cut)
-            if level != self._kv_level:
+            # Against the level of the step the cut was measured in, and
+            # never more accurate than this step's (it only lowers).
+            level = self.level if self._agreed is None else self._agreed
+            want = max(kv_slo_level(self.level, self._combine_last, cut), level)
+            if want != self.want or level != self._kv_level:
                 logger.info(
                     "format switch rank %d: kv_slo step %d, cut %d bytes "
-                    "(decision %d), level %s -> %s",
+                    "(decision %d), wants %s, level %s -> %s",
                     self.rank,
                     ctx.step,
                     cut,
                     d.steps if d is not None else -1,
+                    self.names[want],
                     self.names[self._kv_level],
                     self.names[level],
                 )
+            self.want = want
             self._kv_level = level
         return self._kv_level
 

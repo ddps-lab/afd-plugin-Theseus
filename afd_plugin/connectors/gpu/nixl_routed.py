@@ -464,6 +464,18 @@ class _SendThread:
                         del connector._sending[slot]
 
 
+def agreed_level(wants: list[int | None], num_levels: int) -> int | None:
+    """[theseus plan22] The level the FFN ranks return with a stage's
+    partial sums: the least accurate one the Attention ranks want (kv_slo),
+    None when none sends one."""
+    known = [want for want in wants if want is not None]
+    if not known:
+        return None
+    if len(known) < len(wants) or not 0 <= min(known) <= max(known) < num_levels:
+        raise RuntimeError(f"wanted levels {wants} of {num_levels}")
+    return max(known)
+
+
 class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
     """``P2pNcclRoutedAFDConnector`` with the rows carried by NIXL WRITEs."""
 
@@ -580,6 +592,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._switch: FormatSwitch | None = None
         self._switch_settings = switch_settings_from_vllm_config(vllm_config)
         self._delta_level: dict[int, int] = {}
+        # [theseus plan22] FFN: plan seq -> level agreed for kv_slo.
+        self._agreed: dict[int, int] = {}
         # [theseus plan22] MoE layer position -> combine row bytes per level.
         self._combine_level_rows: dict[int, list[int]] = {}
 
@@ -1107,20 +1121,43 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                         xferlog.add("R", now, arrival, name, 0, body)
                     self._notifs.setdefault(name, []).append(body)
 
-    def _wait_notifs(self, expected: dict[int, bytes], kv_gap: bool = False) -> None:
+    def _wait_notifs(
+        self,
+        expected: dict[int, bytes],
+        kv_gap: bool = False,
+        values: dict[int, int] | None = None,
+    ) -> None:
         """Wait for ``expected[peer]`` from every listed peer (world rank).
 
         ``kv_gap``: this is an Attention rank waiting for partial sums; the
-        paced KV pull is told (see ``_kv_inbound_wait``).
+        paced KV pull is told (see ``_kv_inbound_wait``). ``values``: the
+        notifications are ``<expected[peer]>:<number>``, the number goes to
+        ``values[peer]``.
         """
         missing = {self._peer_agents[peer]: notif for peer, notif in expected.items()}
+        if values is not None:
+            peers = {self._peer_agents[peer]: peer for peer in expected}
+            missing = {name: notif + b":" for name, notif in missing.items()}
         if kv_gap:
             _kv_inbound_wait()
 
         def done() -> bool:
             self._collect_notifs()
-            for name in [n for n in missing if missing[n] in self._notifs.get(n, [])]:
-                self._notifs[name].remove(missing.pop(name))
+            if values is None:
+                for name in [
+                    n for n in missing if missing[n] in self._notifs.get(n, [])
+                ]:
+                    self._notifs[name].remove(missing.pop(name))
+            else:
+                for name in list(missing):
+                    head = missing[name]
+                    notifs = self._notifs.get(name, [])
+                    for notif in notifs:
+                        if notif.startswith(head):
+                            notifs.remove(notif)
+                            values[peers[name]] = int(notif[len(head) :])
+                            del missing[name]
+                            break
             if kv_gap and missing:
                 _kv_inbound_poll()
             return not missing
@@ -1129,13 +1166,14 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
 
     def _wait_counts(
         self, prefix: bytes, peers: list[int]
-    ) -> dict[int, tuple[int, int | None, int | None]]:
-        """Wait for the notification ``<prefix><rows>[:<bytes>[:<level>]]``
-        from every world rank of ``peers`` and return the row count and, for
-        delta dispatch rows, the bytes and the format level each one
+    ) -> dict[int, tuple[int, int | None, int | None, int | None]]:
+        """Wait for the notification ``<prefix><rows>[:<bytes>[:<level>
+        [:<wanted level>]]]`` from every world rank of ``peers`` and return
+        the row count and, for delta dispatch rows, the bytes, the format
+        level and the level wanted for the next step (kv_slo) each one
         announced."""
         missing = {self._peer_agents[peer]: peer for peer in peers}
-        counts: dict[int, tuple[int, int | None, int | None]] = {}
+        counts: dict[int, tuple[int, int | None, int | None, int | None]] = {}
 
         def done() -> bool:
             self._collect_notifs()
@@ -1147,7 +1185,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                         fields = [int(f) for f in notif[len(prefix) :].split(b":")]
                         size = fields[1] if len(fields) > 1 else None
                         level = fields[2] if len(fields) > 2 else None
-                        counts[missing.pop(name)] = (fields[0], size, level)
+                        want = fields[3] if len(fields) > 3 else None
+                        counts[missing.pop(name)] = (fields[0], size, level, want)
                         break
             return not missing
 
@@ -1473,6 +1512,9 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     notif = f"d{plan.seq}:{count}:{nbytes}".encode()
                     if switch is not None:
                         notif += f":{level}".encode()
+                        if switch.wants_combine:
+                            # [theseus plan22] kv_slo: the level it wants.
+                            notif += f":{switch.want}".encode()
                     if count:
                         spans = [(send_bytes.data_ptr() + byte_offset, nbytes)] + [
                             (
@@ -1530,10 +1572,18 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._dbg("A wait combine stage=%d seq=%d", stage, plan.seq)
         with _profile_range(f"afd_nixl.combine_wait[{stage}]"):
             notif = f"c{plan.seq}".encode()
+            # [theseus plan22] kv_slo: the FFN ranks return the agreed level.
+            switch = self.__dict__.get("_switch")
+            agreed: dict[int, int] | None = (
+                {} if switch is not None and switch.wants_combine else None
+            )
             self._wait_notifs(
                 {ffn: notif for ffn in range(self.ffn_size) if plan.send_counts[ffn]},
                 kv_gap=True,
+                values=agreed,
             )
+            if agreed:
+                switch.on_agreed(max(agreed.values()))
         # Gather the result regions of the stage back into the packed
         # (``plan.perm``) order, on the GPU.
         rows_per_region = self.max_tokens
@@ -1685,6 +1735,14 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             if level >= len(self.levels):
                 raise RuntimeError(f"stage {stage} seq {seq}: level {level} sent")
             self._delta_level[stage] = level
+            # [theseus plan22] kv_slo: the least accurate level wanted by the
+            # Attention ranks, returned with the partial sums.
+            agreed = agreed_level(
+                [counts[self.ffn_size + attn][3] for attn in range(self.attn_size)],
+                len(self.levels),
+            )
+            if agreed is not None:
+                self._agreed[seq] = agreed
             # The rows' sizes lie between the level's smallest and largest
             # format (a host check, no GPU sync).
             low, high = self._delta_row_range(level)
@@ -1880,11 +1938,14 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     )
                 )
             offset += count
+        agreed = self._agreed.pop(plan.seq, None)
         pending = PendingCombineWrite(
             slot=slot,
             ready=ready,
             shares=shares,
-            notif=f"c{plan.seq}".encode(),
+            notif=(
+                f"c{plan.seq}" if agreed is None else f"c{plan.seq}:{agreed}"
+            ).encode(),
             packed=packed,
         )
         if _SEND_THREAD:
