@@ -306,6 +306,135 @@ def _waitlog_add(start_ns: int, what: str) -> None:
     _waitlog.add(start_ns, what)
 
 
+# AFD_NIXL_STAGELOG=<path prefix>: the time of every stage (one MoE layer of
+# one micro-batch) on the GPU (CUDA events) and on the host (its thread's
+# clock less the time it spent in _wait_until), appended to
+# <prefix>.<pid>.bin as little-endian int64 records (STAGELOG_FIELDS) once
+# the stage's events have completed (polled, never waited for).
+# Attention: from the partial sums of the previous MoE layer received to the
+# dispatch rows packed (gpu_ns, cpu_ns), and to the wait for this layer's
+# partial sums (gpu_full_ns, cpu_full_ns: the shared experts included); the
+# first MoE layer of a step is not timed (nothing is received before it).
+# FFN: from the received rows on the compute stream to the partial sums
+# staged (both pairs the same); the experts with at least one received row
+# are counted before that start. Unset: no events, nothing else changes.
+_STAGELOG_PATH = os.environ.get("AFD_NIXL_STAGELOG", "")
+STAGELOG_FIELDS = (
+    "role",  # 0 Attention, 1 FFN
+    "layer",
+    "slot",
+    "seq",
+    "start_ns",  # wall clock
+    "cpu_ns",
+    "cpu_full_ns",
+    "wait_ns",  # waits taken out of cpu_full_ns
+    "gpu_ns",
+    "gpu_full_ns",
+    "rows",  # Attention: tokens of the micro-batch; FFN: rows received
+    "active_experts",  # FFN; -1 on the Attention side
+    "level",  # format level of the rows
+)
+_STAGELOG_RECORD = struct.Struct(f"<{len(STAGELOG_FIELDS)}q")
+
+
+@dataclass
+class _OpenStage:
+    """A stage being timed: its start on the GPU and on the host."""
+
+    start: torch.cuda.Event
+    start_ns: int
+    waited_ns: int
+    # Attention: the MoE layer whose partial sums started it, then the
+    # stage's fields and dispatch event once its rows are packed.
+    prev_layer: int = -1
+    fields: list[int] | None = None
+    end: torch.cuda.Event | None = None
+    # FFN: where its active expert count lands (-1: none), the rows' level.
+    active: int = -1
+    level: int = 0
+
+
+class _StageLog:
+    """AFD_NIXL_STAGELOG: stages waiting for their events, written in order."""
+
+    _ACTIVE_SLOTS = 4096
+
+    def __init__(self, prefix: str, device: torch.device) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        self._fd = os.open(f"{prefix}.{os.getpid()}.bin", flags, 0o644)
+        self._offset = time.time_ns() - time.monotonic_ns()
+        self._pending: deque[tuple[list[int], torch.cuda.Event, list[Any], int]] = (
+            deque()
+        )
+        self._lock = threading.Lock()
+        self._local = threading.local()
+        # FFN: active expert counts, copied to the host before the stage starts.
+        self._active = torch.zeros(
+            self._ACTIVE_SLOTS, dtype=torch.int64, pin_memory=device.type == "cuda"
+        )
+        self._next_active = 0
+
+    def waited(self) -> int:
+        """Time the calling thread has spent in _wait_until (ns)."""
+        return getattr(self._local, "ns", 0)
+
+    def add_wait(self, ns: int) -> None:
+        self._local.ns = self.waited() + ns
+
+    def open(self, stream: torch.cuda.Stream, prev_layer: int = -1) -> _OpenStage:
+        start = torch.cuda.Event(enable_timing=True)
+        start.record(stream)
+        return _OpenStage(start, time.monotonic_ns(), self.waited(), prev_layer)
+
+    def count_active(
+        self, topk_ids: torch.Tensor, num_experts: int, stream: torch.cuda.Stream
+    ) -> int:
+        """Enqueue the count of the experts ``topk_ids`` names (ids < 0 are
+        padding) and its copy to the host; returns where it lands."""
+        slot = self._next_active
+        self._next_active = (slot + 1) % self._ACTIVE_SLOTS
+        with torch.cuda.stream(stream):
+            hit = torch.zeros(
+                num_experts + 1, dtype=torch.int32, device=topk_ids.device
+            )
+            hit.index_fill_(0, topk_ids.reshape(-1).long() + 1, 1)
+            self._active[slot].copy_(hit[1:].sum(), non_blocking=True)
+        return slot
+
+    def finish(
+        self,
+        fields: list[int],
+        start: torch.cuda.Event,
+        ends: list[torch.cuda.Event],
+        active: int = -1,
+    ) -> None:
+        """Queue a stage: ``fields`` without its GPU times, its start and its
+        end events (``gpu_ns``, ``gpu_full_ns``)."""
+        with self._lock:
+            self._pending.append((fields, start, ends, active))
+        self.drain()
+
+    def drain(self, wait: bool = False) -> None:
+        out = []
+        with self._lock:
+            while self._pending:
+                fields, start, ends, active = self._pending[0]
+                if wait:
+                    for event in ends:
+                        event.synchronize()
+                elif not all(event.query() for event in ends):
+                    break
+                self._pending.popleft()
+                fields[8] = round(start.elapsed_time(ends[0]) * 1e6)
+                fields[9] = round(start.elapsed_time(ends[-1]) * 1e6)
+                if active >= 0:
+                    fields[11] = int(self._active[active])
+                fields[4] += self._offset
+                out.append(_STAGELOG_RECORD.pack(*fields))
+        if out:
+            os.write(self._fd, b"".join(out))
+
+
 # AFD_NIXL_SEND_THREAD=1: post the dispatch WRITEs (Attention) and the partial
 # sums' WRITEs (FFN) from a send thread. The model thread records an event
 # after the rows are copied into the pinned send buffers and hands the WRITEs
@@ -611,6 +740,13 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._kv_slo_positions: int | None = None
         # [theseus plan22] MoE layer position -> combine row bytes per level.
         self._combine_level_rows: dict[int, list[int]] = {}
+        # AFD_NIXL_STAGELOG (set up with the regions): the log, and the stages
+        # being timed per slot. Attention: the MoE layer last dispatched. FFN:
+        # (host clock, waits) when the rows' notifications were in.
+        self._stagelog: _StageLog | None = None
+        self._open_stages: dict[int, _OpenStage] = {}
+        self._stage_layer: dict[int, int] = {}
+        self._stage_host: dict[int, tuple[int, int]] = {}
 
     # ---------------------------------------------------------------- debug
     def _dbg(self, fmt: str, *args: Any) -> None:
@@ -637,6 +773,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         if self._initialized:
             return
         super().init_afd_connector()
+        if _STAGELOG_PATH:
+            self._stagelog = _StageLog(_STAGELOG_PATH, self.device)
         spec = self.spec
         if spec.quantize_on_attention:
             raise RuntimeError(
@@ -805,6 +943,9 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         xferlog = self.__dict__.get("_xferlog")
         if xferlog is not None:
             xferlog.flush()
+        stagelog = self.__dict__.get("_stagelog")
+        if stagelog is not None:
+            stagelog.drain(wait=True)
         super().close()
 
     def reset_step_state(self) -> None:
@@ -1015,7 +1156,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         start = time.monotonic()
         deadline = start + TRANSFER_TIMEOUT_S
         report = start + _DEBUG_WAIT_S
-        start_ns = time.monotonic_ns() if _WAITLOG_PATH else 0
+        start_ns = time.monotonic_ns() if _WAITLOG_PATH or _STAGELOG_PATH else 0
         while True:
             self._service_writes()
             finished = done()
@@ -1028,6 +1169,9 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             if finished:
                 if _WAITLOG_PATH:
                     _waitlog_add(start_ns, what)
+                stagelog = self.__dict__.get("_stagelog")
+                if stagelog is not None:
+                    stagelog.add_wait(time.monotonic_ns() - start_ns)
                 if _DEBUG and time.monotonic() - start > _DEBUG_WAIT_S:
                     self._dbg_always(
                         "%s done after %.1f s", what, time.monotonic() - start
@@ -1280,6 +1424,58 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             out.narrow(0, offset, n).copy_(share.narrow(0, 0, n), non_blocking=True)
             offset += n
 
+    # ---------------------------------------------------- AFD_NIXL_STAGELOG
+    def _stage_received(self, stage: int) -> None:
+        """Attention: the partial sums of the stage's last MoE layer are in;
+        the stage of the next MoE layer starts."""
+        assert self._stagelog is not None
+        self._open_stages[stage] = self._stagelog.open(
+            torch.cuda.current_stream(self.device),
+            self._stage_layer.get(stage, -2),
+        )
+
+    def _stage_dispatched(
+        self,
+        stage: int,
+        layer: int,
+        plan: P2pAll2AllPlan,
+        level: int,
+        stream: torch.cuda.Stream,
+    ) -> None:
+        """Attention: the stage's rows are packed on ``stream``."""
+        stagelog = self._stagelog
+        assert stagelog is not None
+        self._stage_layer[stage] = layer
+        stage_open = self._open_stages.pop(stage, None)
+        if stage_open is None or stage_open.prev_layer + 1 != layer:
+            # The first MoE layer of a step: nothing was received before it.
+            return
+        stage_open.end = torch.cuda.Event(enable_timing=True)
+        stage_open.end.record(stream)
+        waited = stagelog.waited() - stage_open.waited_ns
+        cpu = time.monotonic_ns() - stage_open.start_ns - waited
+        stage_open.fields = [
+            0, layer, stage, plan.seq, stage_open.start_ns, cpu,
+            0, 0, 0, 0, plan.num_tokens, -1, level,
+        ]  # fmt: skip
+        self._open_stages[stage] = stage_open
+
+    def _stage_waiting(self, stage: int) -> None:
+        """Attention: the stage is about to wait for its partial sums (its
+        shared experts are enqueued)."""
+        stagelog = self._stagelog
+        assert stagelog is not None
+        stage_open = self._open_stages.pop(stage, None)
+        if stage_open is None or stage_open.end is None:
+            return
+        assert stage_open.fields is not None
+        end_full = torch.cuda.Event(enable_timing=True)
+        end_full.record(torch.cuda.current_stream(self.device))
+        waited = stagelog.waited() - stage_open.waited_ns
+        stage_open.fields[6] = time.monotonic_ns() - stage_open.start_ns - waited
+        stage_open.fields[7] = waited
+        stagelog.finish(stage_open.fields, stage_open.start, [stage_open.end, end_full])
+
     def _post_packed(
         self, stage: int, stream: torch.cuda.Stream, post: Callable[[], None]
     ) -> None:
@@ -1411,6 +1607,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                         _mark(f"afd_nixl.write_post[{stage}:{notif.decode()}:{ffn}]")
                     offset += count
 
+            if self.__dict__.get("_stagelog") is not None:
+                self._stage_dispatched(
+                    stage, int(context.metadata.layer_idx), plan, 0, stream
+                )
             self._post_packed(stage, stream, post)
         # Back to the compute stream: the shared experts run while the rows
         # are on the wire.
@@ -1566,6 +1766,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     row_offset += count
                     byte_offset += nbytes
 
+            if self.__dict__.get("_stagelog") is not None:
+                self._stage_dispatched(stage, int(layer_idx), plan, level, stream)
             self._post_packed(stage, stream, post)
         dbo_switch_to_compute()
         self._nixl_pending[stage] = plan
@@ -1583,6 +1785,9 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         # Let the other micro-batches compute and dispatch while this stage's
         # rows travel and its experts run; the shared experts of this stage
         # are already enqueued. Without micro-batches this is a no-op.
+        stagelog = self.__dict__.get("_stagelog")
+        if stagelog is not None:
+            self._stage_waiting(int(ubatch_idx))
         dbo_yield()
         stage = int(ubatch_idx)
         plan = self._nixl_pending.pop(stage, None)
@@ -1610,6 +1815,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             )
             if agreed:
                 switch.on_agreed(max(agreed.values()))
+        if stagelog is not None:
+            self._stage_received(stage)
         # Gather the result regions of the stage back into the packed
         # (``plan.perm``) order, on the GPU.
         rows_per_region = self.max_tokens
@@ -1733,6 +1940,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 f"d{seq}:".encode(),
                 [self.ffn_size + attn for attn in range(self.attn_size)],
             )
+        stagelog = self.__dict__.get("_stagelog")
+        if stagelog is not None:
+            # AFD_NIXL_STAGELOG: the FFN stage starts on the host.
+            self._stage_host[stage] = (time.monotonic_ns(), stagelog.waited())
         attn_counts = [
             counts[self.ffn_size + attn][0] for attn in range(self.attn_size)
         ]
@@ -1857,12 +2068,27 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         payload = super().recv_attn_output(
             ubatch_idx=stage, prefetched=prefetched, **kwargs
         )
+        level = self._delta_level.get(stage, 0)
         if self.delta_dispatch.enabled:
             # The words of the rows; the FFN model rebuilds the rows from them.
             assert self._ffn_model is not None
             self._ffn_model.model.ffn_delta.receive(
                 stage, self._delta_meta.pop(stage), self._delta_level.pop(stage, 0)
             )
+        stagelog = self.__dict__.get("_stagelog")
+        if stagelog is not None and payload.topk_ids is not None:
+            # AFD_NIXL_STAGELOG: the experts with a received row, counted
+            # before the stage starts on the compute stream (the rows are in).
+            stream = torch.cuda.current_stream(self.device)
+            active = stagelog.count_active(
+                payload.topk_ids, self.spec.num_experts, stream
+            )
+            stage_open = stagelog.open(stream)
+            host = self._stage_host.pop(stage, None)
+            if host is not None:
+                stage_open.start_ns, stage_open.waited_ns = host
+            stage_open.active, stage_open.level = active, level
+            self._open_stages[stage] = stage_open
         return payload
 
     def _post_combine(self, pending: PendingCombineWrite) -> None:
@@ -1948,7 +2174,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             # Under host staging into pinned host memory: asynchronous,
             # ``ready`` fires once it has landed.
             staged.copy_(data, non_blocking=True)
-            ready = torch.cuda.Event()
+            stagelog = self.__dict__.get("_stagelog")
+            ready = torch.cuda.Event(enable_timing=stagelog is not None)
             ready.record(torch.cuda.current_stream(self.device))
         # The experts kernel that read the slot's gather buffers precedes
         # this copy on the compute stream.
@@ -1989,6 +2216,31 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             "F staged combine slot=%d seq=%d rows=%d", slot, plan.seq, plan.num_recv
         )
         self._service_writes()
+        stage_open = self._open_stages.pop(slot, None) if stagelog is not None else None
+        if stage_open is not None:
+            assert stagelog is not None
+            waited = stagelog.waited() - stage_open.waited_ns
+            cpu = time.monotonic_ns() - stage_open.start_ns - waited
+            stagelog.finish(
+                [
+                    1,
+                    int(context.metadata.layer_idx),
+                    slot,
+                    plan.seq,
+                    stage_open.start_ns,
+                    cpu,
+                    cpu,
+                    waited,
+                    0,
+                    0,
+                    plan.num_recv,
+                    -1,
+                    stage_open.level,
+                ],  # fmt: skip
+                stage_open.start,
+                [ready],
+                stage_open.active,
+            )
 
     def flush_ffn_output(self) -> None:
         """Post every staged partial sum and complete every WRITE.
