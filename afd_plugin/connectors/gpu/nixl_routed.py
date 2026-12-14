@@ -172,6 +172,19 @@ except ImportError:
         pass
 
 
+try:
+    # [theseus plan22] The paced pull's step-time model counts the bytes and
+    # rows of every dispatch (a vLLM that has it, only while it counts them).
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+        pull_pacer as _kv_pacer,
+    )
+
+    if not hasattr(_kv_pacer, "dispatch_counted"):
+        _kv_pacer = None
+except ImportError:
+    _kv_pacer = None
+
+
 from vllm.v1.worker.ubatching import (
     dbo_switch_to_comm_sync,
     dbo_switch_to_compute,
@@ -1369,6 +1382,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             sources = [
                 (t.data_ptr(), t.stride(0) * t.element_size()) for t in send_rows
             ]
+            if _kv_pacer is not None and _kv_pacer.dispatch_counted:
+                _kv_pacer.on_outbound_dispatch(
+                    n * sum(rb for _, rb in sources), n, self.attn_size, self.ffn_size
+                )
 
             def post() -> None:
                 offset = 0
@@ -1494,6 +1511,13 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         pack_rows, pack_bytes, pack_words = self._delta_pack_views(stage, block)
         send_bytes = send_rows[0].view(-1)
         n, total = plan.num_send, sum(totals)
+        if _kv_pacer is not None and _kv_pacer.dispatch_counted:
+            _kv_pacer.on_outbound_dispatch(
+                total + n * sum(t.stride(0) * t.element_size() for t in send_rows[1:]),
+                n,
+                self.attn_size,
+                self.ffn_size,
+            )
         with _profile_range(f"afd_nixl.dispatch_write[{stage}]"):
             # Rows (and their words) packed destination-major in one kernel
             # into the GPU pack buffers, the routing columns as in the plain
