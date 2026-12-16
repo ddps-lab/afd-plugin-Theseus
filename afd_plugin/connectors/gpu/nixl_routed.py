@@ -536,6 +536,18 @@ _HOST_GATHER_JOIN_COPIES = 3
 # rank, since a receiver holds back the stamped notifications only when it
 # has the limit on itself. AFD_NIXL_XFERLOG: per-rank transfer log.
 PACE_ENV_PREFIX = "AFD_NIXL"
+
+# [theseus plan22] The KV pull's inbound link limit (srv3 tests).
+RECV_PACE_ENV = "VLLM_NIXL_KV_RECV_PACE_MBIT"
+
+
+def _kv_recv_link():
+    """This rank's inbound link limit, set by its KV pull worker, or None."""
+    if _kv_pacer is None or not hasattr(_kv_pacer, "recv_link"):
+        return None
+    return _kv_pacer.recv_link()
+
+
 # States of a NIXL transfer (``transfer`` / ``check_xfer_state``).
 XFER_IN_FLIGHT = "PROC"
 XFER_DONE = "DONE"
@@ -792,6 +804,13 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._xferlog = link_pacer.log_from_env(PACE_ENV_PREFIX, f"rank{rank}")
         self._held_notifs: list[tuple[int, str, bytes]] | None = (
             [] if self._pacer is not None else None
+        )
+        # [theseus plan22] With the KV pull's inbound link limit on
+        # (VLLM_NIXL_KV_RECV_PACE_MBIT, srv3 tests): stamps carry their bytes,
+        # and a receiving rank also takes them through that limit, so its
+        # partial sums queue behind its KV READs.
+        self._stamp_bytes = self._pacer is not None and (
+            float(os.environ.get(RECV_PACE_ENV, "0") or 0) > 0
         )
         # [theseus p2p_nixl adaptive] Attention: what picks the level of each
         # dispatch (None: always level 0, notifications without a level).
@@ -1135,7 +1154,11 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         arrival = now if pacer is None else pacer.arrival_ns(nbytes, now)
         if xferlog is not None:
             xferlog.add("S", now, arrival, peer, nbytes, notif)
-        return notif if pacer is None else link_pacer.stamp(notif, arrival)
+        if pacer is None:
+            return notif
+        return link_pacer.stamp(
+            notif, arrival, nbytes if self.__dict__.get("_stamp_bytes") else None
+        )
 
     def _post_write(self, write: QueuedWrite) -> str:
         """Post ``write`` now, or queue it behind the WRITE in flight to its
@@ -1347,8 +1370,13 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 self._notifs.setdefault(name, []).extend(notifs)
                 continue
             for notif in notifs:
-                body, arrival = link_pacer.split(notif)
+                body, arrival, nbytes = link_pacer.split_bytes(notif)
                 if held is not None and arrival is not None:
+                    if nbytes and (recv := _kv_recv_link()) is not None:
+                        # On the inbound link from when its first byte would
+                        # have come, behind what the link carries before.
+                        start = arrival - int(nbytes / recv.rate)
+                        arrival = max(arrival, recv.arrival_ns(nbytes, start))
                     held.append((arrival, name, body))
                     continue
                 if xferlog is not None:
