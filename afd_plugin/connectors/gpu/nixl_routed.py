@@ -749,6 +749,12 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._stage_host: dict[int, tuple[int, int]] = {}
 
     # ---------------------------------------------------------------- debug
+    @property
+    def _expert_shape(self) -> tuple[int, int, int]:
+        """[theseus plan22] An FFN rank's experts, the model's, and the
+        experts a token chooses, for the paced KV pull."""
+        return self.num_local_experts, self.spec.num_experts, self.spec.top_k
+
     def _dbg(self, fmt: str, *args: Any) -> None:
         """Log while the first _DEBUG_PLANS plans are handled (AFD_NIXL_DEBUG=2)."""
         if _DEBUG_LEVEL >= 2 and self._dbg_plan < _DEBUG_PLANS:
@@ -1580,7 +1586,11 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             ]
             if _kv_pacer is not None and _kv_pacer.dispatch_counted:
                 _kv_pacer.on_outbound_dispatch(
-                    n * sum(rb for _, rb in sources), n, self.attn_size, self.ffn_size
+                    n * sum(rb for _, rb in sources),
+                    n,
+                    self.attn_size,
+                    self.ffn_size,
+                    *self._expert_shape,
                 )
 
             def post() -> None:
@@ -1717,6 +1727,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 n,
                 self.attn_size,
                 self.ffn_size,
+                *self._expert_shape,
             )
         with _profile_range(f"afd_nixl.dispatch_write[{stage}]"):
             # Rows (and their words) packed destination-major in one kernel

@@ -18,13 +18,14 @@ settings (the error is logged once per version of the file).
 Keys:
 
 * ``rule``: ``fixed`` (default), ``cycle_step``, ``cycle_layer``,
-  ``layer_budget``, ``kv_slo`` or ``<module>:<function>``.
+  ``layer_budget``, ``kv_slo``, ``two_slo`` or ``<module>:<function>``.
 * ``level``: the level of ``fixed`` (a name or an index, default 0).
 * ``layers``: ``{MoE layer position: level}``, per-layer levels of ``fixed``.
 * ``target_ms``: ``layer_budget``'s limit of a dispatch's time on the link.
 * ``raise_steps``: ``kv_slo``'s steps in a row before it wants one level
   more accurate (default 8).
-* ``layer_order``: ``kv_slo``'s order of lowering the MoE layers, a JSON
+* ``layer_order``: ``kv_slo``'s and ``two_slo``'s order of lowering the
+  MoE layers, a JSON
   file's path (or the list itself) of ``[MoE layer position, level]``
   entries, each lowering one layer by one level (the least sensitive first),
   settings only. Without it all MoE layers use one level.
@@ -59,6 +60,10 @@ Rules:
   slack still holds those partial sums (the step stays within the TPOT
   limit). Once a step it writes the position in use and the one it wants
   into the decision (``position``, ``want``).
+* ``two_slo`` ([theseus plan22]): positions as ``kv_slo``'s. At every step's
+  start the paced KV pull (``VLLM_NIXL_KV_PULL_PACE=two_slo``) reads the
+  step before's partial sums at every position and the position of this step
+  (``set_format_view``); the rank keeps its position.
 * ``<module>:<function>``: ``function(ctx: SwitchContext) -> int`` (a level
   index), imported once.
 
@@ -86,7 +91,7 @@ from vllm.logger import init_logger
 # Under the vllm logger, as the connector's, so the lines reach the server log.
 logger = init_logger(f"vllm.{__name__}")
 
-RULES = ("fixed", "cycle_step", "cycle_layer", "layer_budget", "kv_slo")
+RULES = ("fixed", "cycle_step", "cycle_layer", "layer_budget", "kv_slo", "two_slo")
 KEYS = {"rule", "level", "layers", "target_ms", "mbit", "burst", "raise_steps"}
 SETTINGS_ONLY = {"control", "log_s", "log_path", "layer_order"}
 CONTROL_ONLY = {"mbit", "burst"}
@@ -143,6 +148,8 @@ class FormatSwitch:
             )
         # kv_slo: the paced KV pull's decision (set by _make_rule).
         self._kv_decision: Callable[[], Any] | None = None
+        # two_slo: the paced KV pull's FormatView (set by _make_rule).
+        self._view_type: Any = None
         self._base = self._checked(raw)
         self._settings = dict(self._base)
         self._rule = self._make_rule(self._settings)
@@ -151,8 +158,8 @@ class FormatSwitch:
         self._order: list[tuple[int, int]] | None = None
         self._order_levels: list[dict[int, int]] = []
         if order is not None:
-            if self._base["rule"] != "kv_slo":
-                raise ValueError("switch: layer_order needs the kv_slo rule")
+            if self._base["rule"] not in ("kv_slo", "two_slo"):
+                raise ValueError("switch: layer_order needs the kv_slo or two_slo rule")
             self._order = load_layer_order(order, self.names)
             levels: dict[int, int] = {}
             self._order_levels.append(levels)
@@ -243,7 +250,7 @@ class FormatSwitch:
     @property
     def wants_combine(self) -> bool:
         """Whether the rule needs ``on_combine``."""
-        return self._settings["rule"] == "kv_slo"
+        return self._settings["rule"] in ("kv_slo", "two_slo")
 
     def on_combine(self, level_bytes: Sequence[int], layer_pos: int) -> None:
         """Partial sums of MoE layer position ``layer_pos`` just received;
@@ -254,8 +261,8 @@ class FormatSwitch:
 
     # ------------------------------------------------------------------ rules
     def on_agreed(self, position: int) -> None:
-        """kv_slo: the position the FFN ranks returned with partial sums of
-        this step (every rank's ``want``, the last)."""
+        """kv_slo, two_slo: the position the FFN ranks returned with partial
+        sums of this step (every rank's ``want``, the last)."""
         if not 0 <= position < self.positions:
             raise ValueError(f"switch: agreed position {position} of {self.positions}")
         self._agreed = position
@@ -263,8 +270,12 @@ class FormatSwitch:
     def _position_bytes(self) -> list[int] | None:
         """kv_slo: the step before's partial sums at every position (None:
         not yet)."""
-        last = self._combine_last
-        if last is None:
+        return self._bytes_by_position(self._combine_last)
+
+    def _bytes_by_position(self, last: dict[int, list[int]] | None) -> list[int] | None:
+        """A step's partial sums (per MoE layer position, at every level) at
+        every position (None: no step)."""
+        if not last:
             return None
         if self._order is None:
             return [
@@ -336,6 +347,31 @@ class FormatSwitch:
             return self._kv_pos
         return self._order_levels[self._kv_pos].get(ctx.layer_pos, 0)
 
+    def _two_slo(self, ctx: SwitchContext) -> int:
+        if ctx.step != self._kv_step:
+            self._kv_step = ctx.step
+            self._kv_pos = self._position_now()
+            self.want = self._kv_pos
+        if self._order is None:
+            return self._kv_pos
+        return self._order_levels[self._kv_pos].get(ctx.layer_pos, 0)
+
+    def _position_now(self) -> int:
+        """two_slo: the position of the step about to start: the one the FFN
+        ranks returned last."""
+        return self._kv_pos if self._agreed is None else self._agreed
+
+    def _two_slo_view(self) -> Any:
+        """two_slo: what the paced KV pull reads at a step's start (before
+        its first dispatch): the step before's partial sums at every position
+        and the position of the step."""
+        last = self._combine_now if any(map(any, self._combine_now.values())) else None
+        return self._view_type(
+            position_bytes=self._bytes_by_position(last or self._combine_last),
+            position=self._position_now(),
+            lowest=self.positions - 1,
+        )
+
     def _level_index(self, value: Any) -> int:
         return level_index(value, self.names)
 
@@ -351,14 +387,15 @@ class FormatSwitch:
         if not isinstance(layers, Mapping):
             raise ValueError("switch: layers must map MoE layer positions to levels")
         out["layers"] = {int(k): self._level_index(v) for k, v in layers.items()}
-        if (
-            out["rule"] == "kv_slo"
-            and os.environ.get("VLLM_NIXL_KV_PULL_PACE", "").split(":")[0] != "knobs"
-        ):
-            raise ValueError(
-                "switch: kv_slo needs the paced KV pull's knobs policy "
-                "(VLLM_NIXL_KV_PULL_PACE=knobs)"
-            )
+        for rule, policy in (("kv_slo", "knobs"), ("two_slo", "two_slo")):
+            if (
+                out["rule"] == rule
+                and os.environ.get("VLLM_NIXL_KV_PULL_PACE", "").split(":")[0] != policy
+            ):
+                raise ValueError(
+                    f"switch: {rule} needs the paced KV pull's {policy} policy "
+                    f"(VLLM_NIXL_KV_PULL_PACE={policy})"
+                )
         if int(out.get("raise_steps", 8)) < 1:
             raise ValueError("switch: raise_steps must be 1 or more")
         if out["rule"] == "layer_budget":
@@ -389,6 +426,14 @@ class FormatSwitch:
 
             self._kv_decision = decision
             return self._kv_slo
+        if rule == "two_slo":
+            from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+                pull_pacer,
+            )
+
+            self._view_type = pull_pacer.FormatView
+            pull_pacer.set_format_view(self._two_slo_view)
+            return self._two_slo
         module, sep, name = str(rule).partition(":")
         if not sep:
             raise ValueError(
