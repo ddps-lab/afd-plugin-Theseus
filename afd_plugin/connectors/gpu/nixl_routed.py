@@ -162,7 +162,7 @@ try:
     )
 except ImportError:
 
-    def _kv_inbound_gap(nbytes: int, lowest_nbytes: int | None = None) -> None:
+    def _kv_inbound_gap(nbytes: int) -> None:
         pass
 
     def _kv_inbound_poll() -> None:
@@ -218,9 +218,6 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 logger = init_logger(f"vllm.{__name__}")
-
-# [theseus plan22] two_slo: the FFN ranks' stage times for the paced pull.
-_kv_ffn_sample = getattr(_kv_pacer, "on_ffn_sample", None)
 
 # Same as the NCCL groups of the routed connector: a stalled peer surfaces
 # as an error instead of a hang.
@@ -675,7 +672,7 @@ class _SendThread:
 
 
 def agreed_level(wants: list[int | None], positions: int) -> int | None:
-    """[theseus plan22] The kv_slo position (a level, or a count of
+    """[theseus plan22] The two_slo position (a level, or a count of
     ``layer_order`` entries) the FFN ranks return with a stage's partial
     sums: the last one the Attention ranks want, None when none sends one."""
     known = [want for want in wants if want is not None]
@@ -802,10 +799,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._switch: FormatSwitch | None = None
         self._switch_settings = switch_settings_from_vllm_config(vllm_config)
         self._delta_level: dict[int, int] = {}
-        # [theseus plan22] FFN: plan seq -> position agreed for kv_slo, and
+        # [theseus plan22] FFN: plan seq -> position agreed for two_slo, and
         # how many positions there are (None: not yet read).
         self._agreed: dict[int, int] = {}
-        self._kv_slo_positions: int | None = None
+        self._switch_positions: int | None = None
         # [theseus plan22] MoE layer position -> combine row bytes per level.
         self._combine_level_rows: dict[int, list[int]] = {}
         # AFD_NIXL_STAGELOG (set up with the regions): the log, and the stages
@@ -1417,7 +1414,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         """Wait for the notification ``<prefix><rows>[:<bytes>[:<level>
         [:<wanted level>]]]`` from every world rank of ``peers`` and return
         the row count and, for delta dispatch rows, the bytes, the format
-        level and the level wanted for the next step (kv_slo) each one
+        level and the level wanted for the next step (two_slo) each one
         announced."""
         missing = {self._peer_agents[peer]: peer for peer in peers}
         counts: dict[int, tuple[int, int | None, int | None, int | None]] = {}
@@ -1832,7 +1829,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     if switch is not None:
                         notif += f":{level}".encode()
                         if switch.wants_combine:
-                            # [theseus plan22] kv_slo: the position it wants.
+                            # [theseus plan22] two_slo: the position it wants.
                             notif += f":{switch.want}".encode()
                     if count:
                         spans = [(send_bytes.data_ptr() + byte_offset, nbytes)] + [
@@ -1896,9 +1893,9 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._dbg("A wait combine stage=%d seq=%d", stage, plan.seq)
         with _profile_range(f"afd_nixl.combine_wait[{stage}]"):
             notif = f"c{plan.seq}".encode()
-            # [theseus plan22] kv_slo, two_slo: the FFN ranks return the
-            # agreed position; two_slo: with an FFN stage's time, its active
-            # experts and rows (``:<ns>:<experts>:<rows>``, ns -1: none).
+            # [theseus plan22] two_slo: the FFN ranks return the agreed
+            # position with an FFN stage's time, its active experts and rows
+            # (``:<ns>:<experts>:<rows>``, ns -1: none).
             switch = self.__dict__.get("_switch")
             returned: dict[int, bytes] | None = (
                 {} if switch is not None and switch.wants_combine else None
@@ -1912,12 +1909,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 agreed = []
                 for value in returned.values():
                     fields = [int(field) for field in value.split(b":")]
-                    if fields[0] >= 0:
-                        agreed.append(fields[0])
-                    if len(fields) == 4 and _kv_ffn_sample is not None:
-                        _kv_ffn_sample(*fields[1:])
-                if agreed:
-                    switch.on_agreed(max(agreed))
+                    agreed.append(fields[0])
+                    if len(fields) == 4 and _kv_pacer is not None:
+                        _kv_pacer.on_ffn_sample(*fields[1:])
+                switch.on_agreed(max(agreed))
         if stagelog is not None:
             self._stage_received(stage)
         # Gather the result regions of the stage back into the packed
@@ -1929,10 +1924,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         )
         row_bytes = 0
         plain_row_bytes = self._results.shape[1] * self._results.element_size()
-        # [theseus plan22] With the kv_slo rule: the rows' bytes at every level
-        # for the rule, and in the least accurate one for the paced KV pull's
-        # decisions (None: the format does not follow the KV pull).
-        lowest_bytes = None
+        # [theseus plan22] With the two_slo rule: the rows' bytes at every
+        # level, for the paced KV pull's view of the positions.
         if delta_pending is not None:
             # The rows come back in the level they were sent with.
             state, packed, sent = delta_pending
@@ -1950,13 +1943,12 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 rows = sum(counts)
                 level_bytes = [rows * size for size in sizes]
                 switch.on_combine(level_bytes, packed.layer_pos)
-                lowest_bytes = level_bytes[-1]
         if row_bytes:
             # Combine compression: each FFN rank's rows are packed bytes at
             # the head of its region (the row size of this MoE layer); rebuilt
             # in fp32, they go into its states as they are, and are summed in
             # the model dtype.
-            _kv_inbound_gap(sum(counts) * row_bytes, lowest_bytes)
+            _kv_inbound_gap(sum(counts) * row_bytes)
             data = torch.empty(
                 sum(counts) * row_bytes, dtype=torch.uint8, device=self.device
             )
@@ -1981,7 +1973,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             back = partials.to(self._results.dtype)
         else:
             row_bytes = plain_row_bytes
-            _kv_inbound_gap(sum(counts) * row_bytes, lowest_bytes)
+            _kv_inbound_gap(sum(counts) * row_bytes)
             back = torch.empty(
                 (sum(counts), self._results.shape[1]),
                 dtype=self._results.dtype,
@@ -2075,14 +2067,14 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             if level >= len(self.levels):
                 raise RuntimeError(f"stage {stage} seq {seq}: level {level} sent")
             self._delta_level[stage] = level
-            # [theseus plan22] kv_slo: the last position wanted by the
+            # [theseus plan22] two_slo: the last position wanted by the
             # Attention ranks, returned with the partial sums.
-            positions = self.__dict__.get("_kv_slo_positions")
+            positions = self.__dict__.get("_switch_positions")
             if positions is None:
                 positions = switch_positions(
                     self._switch_settings, [lv.name for lv in self.levels]
                 )
-                self._kv_slo_positions = positions
+                self._switch_positions = positions
             agreed = agreed_level(
                 [counts[self.ffn_size + attn][3] for attn in range(self.attn_size)],
                 positions,
@@ -2314,9 +2306,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 )
             offset += count
         agreed = self._agreed.pop(plan.seq, None)
-        notif = f"c{plan.seq}" if agreed is None else f"c{plan.seq}:{agreed}"
-        if times is not None:
-            notif = f"c{plan.seq}:{-1 if agreed is None else agreed}{times.last()}"
+        notif = f"c{plan.seq}"
+        if agreed is not None:
+            # two_slo: the agreed position and the latest stage measured.
+            notif += f":{agreed}{times.last() if times is not None else ''}"
         pending = PendingCombineWrite(
             slot=slot,
             ready=ready,

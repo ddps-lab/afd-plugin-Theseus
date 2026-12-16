@@ -79,7 +79,7 @@ class FakeAgent:
 
 def test_dispatch_notifications_carry_the_level() -> None:
     connector = object.__new__(NixlRoutedAFDConnector)
-    # kv_slo appends the position the Attention rank wants.
+    # two_slo appends the position the Attention rank wants.
     connector.agent = FakeAgent(
         {
             "a0": [b"d3:2:100:1"],
