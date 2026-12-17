@@ -1933,7 +1933,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 kv_gap=True,
                 values=returned,
             )
-            if returned:
+            if returned and switch is not None:
                 agreed = []
                 for value in returned.values():
                     fields = [int(field) for field in value.split(b":")]
