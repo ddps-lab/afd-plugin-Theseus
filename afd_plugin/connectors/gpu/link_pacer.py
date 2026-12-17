@@ -45,6 +45,7 @@ import threading
 import time
 
 STAMP_SEP = b"@"
+BYTES_SEP = b":"
 
 
 class LinkPacer:
@@ -127,16 +128,29 @@ def pacer_from_env(prefix: str) -> LinkPacer | None:
     return LinkPacer(mbit, burst)
 
 
-def stamp(notif: bytes, arrival_ns: int) -> bytes:
-    return notif + STAMP_SEP + str(int(arrival_ns)).encode()
+def stamp(notif: bytes, arrival_ns: int, nbytes: int | None = None) -> bytes:
+    """``notif`` stamped with its arrival time and, for a receiver that limits
+    its inbound link as well (``VLLM_NIXL_KV_RECV_PACE_MBIT``), its bytes."""
+    tail = str(int(arrival_ns)).encode()
+    if nbytes is not None:
+        tail += BYTES_SEP + str(int(nbytes)).encode()
+    return notif + STAMP_SEP + tail
+
+
+def split_bytes(notif: bytes) -> tuple[bytes, int | None, int]:
+    """``(notification, arrival ns, bytes)``; the time is None when not
+    stamped, the bytes 0 when not given."""
+    body, sep, tail = notif.rpartition(STAMP_SEP)
+    arrival, _, nbytes = tail.partition(BYTES_SEP)
+    if not sep or not arrival.isdigit() or (nbytes and not nbytes.isdigit()):
+        return notif, None, 0
+    return body, int(arrival), int(nbytes or 0)
 
 
 def split(notif: bytes) -> tuple[bytes, int | None]:
     """``(notification, arrival ns)``; the time is None when not stamped."""
-    body, sep, tail = notif.rpartition(STAMP_SEP)
-    if not sep or not tail.isdigit():
-        return notif, None
-    return body, int(tail)
+    body, arrival, _ = split_bytes(notif)
+    return body, arrival
 
 
 class TransferLog:
