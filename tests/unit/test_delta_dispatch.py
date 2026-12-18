@@ -36,6 +36,7 @@ from afd_plugin.delta_dispatch import (
     encode_combine_reference,
     encode_rows_reference,
     format_levels,
+    gather_routing,
     row_bytes,
 )
 
@@ -1657,3 +1658,77 @@ def test_one_level_settings_read_as_before() -> None:
         format_levels({"levels": [{"delta_dispatch": {"mode": "full_bf16"}}, {}]})
     with pytest.raises(ValueError, match="not both"):
         format_levels({**plain, "levels": SWITCH_LEVELS})
+
+
+def _routing(tokens: int, top_k: int, rows: int, seed: int):
+    """Routing columns with values a float copy could change (-1 ids, NaN
+    payloads, -0.0, subnormals) and a destination-major order with repeats."""
+    gen = torch.Generator().manual_seed(seed)
+    ids = torch.randint(-1, 64, (tokens, top_k), generator=gen, dtype=torch.int32)
+    bits = torch.randint(
+        -(2**31), 2**31 - 1, (tokens, top_k), generator=gen, dtype=torch.int32
+    )
+    bits[0, 0] = 0x7FC0_1234  # NaN with a payload
+    bits[0, 1 % top_k] = -(2**31)  # -0.0
+    bits[1 % tokens, 0] = 1  # smallest subnormal
+    perm = torch.randint(0, tokens, (rows,), generator=gen, dtype=torch.int64)
+    return perm, ids, bits.view(torch.float32)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "top_k", "rows"), [(5, 2, 9), (37, 6, 70), (1, 8, 1)]
+)
+def test_gather_routing_is_index_select(tokens, top_k, rows):
+    """The dispatch's routing columns in its order: what index_select gives,
+    bit for bit, and nothing past the rows written."""
+    perm, ids, weights = _routing(tokens, top_k, rows, seed=tokens)
+    ids_out = torch.full((rows + 3, top_k), 7, dtype=torch.int32)
+    weights_out = torch.full((rows + 3, top_k), 7, dtype=torch.int32).view(
+        torch.float32
+    )
+    gather_routing(perm, ids, weights, ids_out, weights_out)
+    assert torch.equal(ids_out[:rows], ids.index_select(0, perm))
+    assert torch.equal(
+        weights_out[:rows].view(torch.int32),
+        weights.index_select(0, perm).view(torch.int32),
+    )
+    assert (ids_out[rows:] == 7).all() and (
+        weights_out[rows:].view(torch.int32) == 7
+    ).all()
+
+
+@needs_kernels
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize(
+    ("tokens", "top_k", "rows"), [(5, 2, 9), (37, 6, 70), (1, 8, 1), (300, 6, 600)]
+)
+def test_triton_gather_routing_is_index_select(tokens, top_k, rows, pinned):
+    """The one-kernel gather of AFD_NIXL_PACK_DIRECT: index_select's bits,
+    also when the outputs are pinned host memory (the send buffers), written
+    through the device mapping; nothing past the rows written."""
+    if pinned and KERNEL_DEVICE != "cuda":
+        pytest.skip("pinned host outputs need CUDA")
+    from afd_plugin import delta_dispatch_triton
+
+    perm, ids, weights = _routing(tokens, top_k, rows, seed=tokens + 1)
+    out_device = "cpu" if pinned else KERNEL_DEVICE
+
+    def column(dtype):
+        out = torch.full((rows + 3, top_k), 7, dtype=torch.int32, device=out_device)
+        if pinned:
+            out = out.pin_memory()
+        return out.view(dtype)
+
+    ids_out, weights_out = column(torch.int32), column(torch.float32)
+    dev = [t.to(KERNEL_DEVICE, copy=True) for t in (perm, ids, weights)]
+    delta_dispatch_triton.gather_routing(*dev, ids_out, weights_out)
+    if KERNEL_DEVICE == "cuda":
+        torch.cuda.synchronize()
+    assert torch.equal(ids_out[:rows].cpu(), ids.index_select(0, perm))
+    assert torch.equal(
+        weights_out[:rows].view(torch.int32).cpu(),
+        weights.index_select(0, perm).view(torch.int32),
+    )
+    assert (ids_out[rows:] == 7).all() and (
+        weights_out[rows:].view(torch.int32) == 7
+    ).all()

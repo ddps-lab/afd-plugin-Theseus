@@ -103,7 +103,9 @@ notification carries the stage's byte count after the row count. The
 Attention side works out the formats and per-FFN byte counts right after the
 plan (before the host waits for it, so no extra synchronization), encodes the
 rows into the pack buffer, and adds each FFN rank's returned partial sums to
-that rank's states before summing them. The FFN side hands the words to the
+that rank's states before summing them. ``AFD_NIXL_PACK_DIRECT=1`` writes the
+words and the routing columns straight into the pinned send buffers (see the
+setting). The FFN side hands the words to the
 FFN model, which rebuilds and normalizes the rows.
 
 Combine compression (``connector_extra_config = {"combine": {...}}``, with
@@ -211,6 +213,7 @@ from afd_plugin.delta_dispatch import (
     AttentionDeltaState,
     PackedDispatch,
     format_levels,
+    gather_routing,
     switch_settings_from_vllm_config,
 )
 
@@ -584,6 +587,17 @@ _SEND_THREAD = os.environ.get("AFD_NIXL_SEND_THREAD", "0") == "1"
 # keep their direct copies). Same bytes on the GPU either way. The aggregated
 # engine's VLLM_P2P_NIXL_HOST_GATHER does the same.
 _HOST_GATHER = os.environ.get("AFD_NIXL_HOST_GATHER", "1") != "0"
+# AFD_NIXL_PACK_DIRECT=1 (delta dispatch, Attention): the encode kernel writes
+# a stage's words straight into the pinned send buffer and one kernel gathers
+# both routing columns (ids, weights) into theirs, through the device mapping
+# of the pinned memory; only the encoded rows still go through the GPU pack
+# buffer and one copy. That leaves one kernel and one copy where the packing
+# ran two index_select kernels and four copies, with the slicing around them,
+# all host work on the Attention thread. The send buffers' views are sliced
+# once per stage. Same bytes in the send buffers. A stage whose ids need the
+# expert copies' mask packs as before. Unset or 0: the packing before this
+# setting.
+_PACK_DIRECT = os.environ.get("AFD_NIXL_PACK_DIRECT", "0") == "1"
 _HOST_GATHER_BYTES_PER_COPY = 64 * 1024
 _HOST_GATHER_JOIN_COPIES = 3
 # AFD_NIXL_PACE_MBIT / AFD_NIXL_PACE_BURST: software link speed limit for
@@ -1821,6 +1835,18 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             got = views[stage] = (rows, rows[0].view(-1), rows[3].view(-1))
         return got
 
+    def _send_views(
+        self, stage: int, block: slice
+    ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor]:
+        """``AFD_NIXL_PACK_DIRECT``: the stage's block of the send buffers,
+        and its bytes and words flat, sliced once per stage."""
+        views = self.__dict__.setdefault("_send_block_views", {})
+        got = views.get(stage)
+        if got is None:
+            rows = [t[block] for t in self._rows]
+            got = views[stage] = (rows, rows[0].view(-1), rows[3].view(-1))
+        return got
+
     def _delta_row_range(self, level: int = 0) -> tuple[int, int]:
         """The smallest and largest row of the delta dispatch format
         ``level``, worked out once per level (the aggregated
@@ -1897,9 +1923,15 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         )
         block_rows = self.ffn_size * self.max_tokens
         block = slice(stage * block_rows, (stage + 1) * block_rows)
-        send_rows = [t[block] for t in self._rows]
+        # AFD_NIXL_PACK_DIRECT: the words and the routing columns go straight
+        # into the send buffers, unless the ids need the expert copies' mask.
+        direct = _PACK_DIRECT and stage not in self._copy_rank_of
+        if direct:
+            send_rows, send_bytes, send_words = self._send_views(stage, block)
+        else:
+            send_rows = [t[block] for t in self._rows]
+            send_bytes = send_rows[0].view(-1)
         pack_rows, pack_bytes, pack_words = self._delta_pack_views(stage, block)
-        send_bytes = send_rows[0].view(-1)
         n, total = plan.num_send, sum(totals)
         if _kv_pacer is not None and _kv_pacer.dispatch_counted:
             _kv_pacer.on_outbound_dispatch(
@@ -1910,17 +1942,26 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 *self._expert_shape,
             )
         with _profile_range(f"afd_nixl.dispatch_write[{stage}]"):
-            # Rows (and their words) packed destination-major in one kernel
-            # into the GPU pack buffers, the routing columns as in the plain
-            # path, then everything copied into the pinned send buffers.
-            state.encode(packed, src, n, pack_bytes, pack_words, self.role_rank)
-            send_bytes[:total].copy_(pack_bytes[:total], non_blocking=True)
-            for i, column in ((1, ids), (2, weights)):
-                torch.index_select(column, 0, plan.perm, out=pack_rows[i][:n])
-                if i == 1:
-                    self._mask_copied_ids(pack_rows[1], stage, plan, pending)
-                send_rows[i][:n].copy_(pack_rows[i][:n], non_blocking=True)
-            send_rows[3][:n].copy_(pack_rows[3][:n], non_blocking=True)
+            if direct:
+                # Rows packed destination-major into the GPU pack buffer and
+                # copied over, their words and the routing columns written
+                # into the send buffers by the kernels themselves.
+                state.encode(packed, src, n, pack_bytes, send_words, self.role_rank)
+                send_bytes[:total].copy_(pack_bytes[:total], non_blocking=True)
+                gather_routing(plan.perm, ids, weights, send_rows[1], send_rows[2])
+            else:
+                # Rows (and their words) packed destination-major in one
+                # kernel into the GPU pack buffers, the routing columns as in
+                # the plain path, then everything copied into the pinned send
+                # buffers.
+                state.encode(packed, src, n, pack_bytes, pack_words, self.role_rank)
+                send_bytes[:total].copy_(pack_bytes[:total], non_blocking=True)
+                for i, column in ((1, ids), (2, weights)):
+                    torch.index_select(column, 0, plan.perm, out=pack_rows[i][:n])
+                    if i == 1:
+                        self._mask_copied_ids(pack_rows[1], stage, plan, pending)
+                    send_rows[i][:n].copy_(pack_rows[i][:n], non_blocking=True)
+                send_rows[3][:n].copy_(pack_rows[3][:n], non_blocking=True)
 
             def post() -> None:
                 row_offset = byte_offset = 0

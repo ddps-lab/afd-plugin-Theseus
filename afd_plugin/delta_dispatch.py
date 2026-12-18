@@ -1052,6 +1052,27 @@ def encode_rows(cfg: DeltaDispatchConfig, *args: Any) -> None:
     encode_rows_reference(cfg, *args)
 
 
+def gather_routing(
+    perm: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    ids_out: torch.Tensor,
+    weights_out: torch.Tensor,
+) -> None:
+    """``ids_out[r] = ids[perm[r]]`` and ``weights_out[r] = weights[perm[r]]``
+    for every ``r < len(perm)``, bit for bit: the routing columns of a
+    dispatch in its order. On CUDA one kernel for both (the outputs may be
+    pinned host memory), else ``index_select``."""
+    if perm.is_cuda:
+        from afd_plugin import delta_dispatch_triton
+
+        delta_dispatch_triton.gather_routing(perm, ids, weights, ids_out, weights_out)
+        return
+    rows = perm.shape[0]
+    torch.index_select(ids, 0, perm, out=ids_out[:rows])
+    torch.index_select(weights, 0, perm, out=weights_out[:rows])
+
+
 def decode_rows(
     cfg: DeltaDispatchConfig, *args: Any, nvfp4: bool | None = None, **kwargs: Any
 ) -> None:
@@ -1614,5 +1635,6 @@ __all__ = [
     "decode_rows_reference",
     "encode_combine_reference",
     "encode_rows_reference",
+    "gather_routing",
     "row_bytes",
 ]
