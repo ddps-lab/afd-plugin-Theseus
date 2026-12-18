@@ -32,6 +32,12 @@ connector):
   and leaves the notifications as they were.
 * ``<prefix>_PACE_BURST``: bucket size in bytes (default 0: every transfer
   waits for all its bytes at the link rate).
+* ``<prefix>_PACE_SHARE`` (an inbound link, ``VLLM_NIXL_KV_RECV``): the share
+  ``sigma`` of the link a partial sum gets while bytes are still ahead of it
+  (``share_arrival_ns``); 0 (default): one queue in arrival order. With it,
+  ``<prefix>_PACE_QUEUE_MS`` (default 6.5) is the most a partial sum waits
+  behind those bytes first (0: no bound). Both were fitted to the Attention's
+  2.5 Gbit/s ingress (tbf) of a cluster run without paced pull: 0.3, 6.5 ms.
 * ``<prefix>_XFERLOG``: path prefix of a transfer log; each rank writes
   ``<prefix>.<tag>.tsv`` with one line per sent transfer (``S``), received
   notification (``R``) and step boundary (``T``), times in monotonic ns.
@@ -40,6 +46,7 @@ connector):
 from __future__ import annotations
 
 import atexit
+import bisect
 import os
 import threading
 import time
@@ -51,13 +58,30 @@ BYTES_SEP = b":"
 class LinkPacer:
     """Token bucket of one sending rank (see the module docstring)."""
 
-    def __init__(self, mbit: float, burst_bytes: int = 0) -> None:
+    def __init__(
+        self,
+        mbit: float,
+        burst_bytes: int = 0,
+        share: float = 0.0,
+        queue_ns: int = 0,
+    ) -> None:
         if mbit <= 0:
             raise ValueError(f"link rate must be positive, not {mbit} Mbit/s")
         if burst_bytes < 0:
             raise ValueError(f"burst must be >= 0 bytes, not {burst_bytes}")
+        if not 0 <= share <= 1 or queue_ns < 0:
+            raise ValueError(
+                f"share must be in [0, 1] and queue >= 0: {share}, {queue_ns}"
+            )
         self.mbit = float(mbit)
         self.burst = int(burst_bytes)
+        self.share = float(share)
+        self.queue_ns = int(queue_ns)
+        # share: when the partial sums that came while bytes were ahead of
+        # them came (in time order), and the running sum of the link time
+        # they took (shift_ns).
+        self._shared_at: list[int] = []
+        self._shared_sum: list[int] = [0]
         # Bytes per nanosecond.
         self.rate = self.mbit * 1e6 / 8 / 1e9
         self._tokens = float(self.burst)
@@ -92,6 +116,55 @@ class LinkPacer:
             self.delay_ns += arrival - now
             return arrival
 
+    def share_arrival_ns(self, nbytes: int, sent_ns: int, send_rate: float) -> int:
+        """With ``share``: when a partial sum of ``nbytes``, sent at
+        ``send_rate`` (bytes/ns) and through the sender's bucket at
+        ``sent_ns``, has come in over this link. Its first byte can come at
+        ``s = sent_ns - nbytes / send_rate``; with ``D`` ns of bytes still
+        ahead of it then, it waits ``w = min(D, queue_ns)`` (``D`` when
+        ``queue_ns`` is 0) and, while bytes are left ahead, comes at
+        ``min(send_rate, share x rate)`` (never faster than ``rate``). The
+        link carries its bytes in any case: what was ahead is pushed back by
+        ``nbytes / rate`` (``shift_ns``)."""
+        with self._lock:
+            sent = nbytes / send_rate
+            now = max(int(sent_ns - sent), self._last)
+            self._refill(now)
+            debt = int(-self._tokens / self.rate) if self._tokens < 0 else 0
+            wait = min(debt, self.queue_ns) if self.queue_ns else debt
+            extra = max(nbytes / self.rate - sent, 0.0)
+            if debt > wait:
+                slow = nbytes / min(send_rate, self.share * self.rate) - sent
+                extra = max(extra, min(slow, debt - wait))
+            self._tokens -= nbytes
+            if debt:
+                if len(self._shared_at) >= 8192:
+                    del self._shared_at[:4096], self._shared_sum[:4096]
+                self._shared_at.append(now)
+                self._shared_sum.append(self._shared_sum[-1] + int(nbytes / self.rate))
+            arrival = sent_ns + wait + int(extra)
+            self.sent_bytes += nbytes
+            self.sends += 1
+            self.delay_ns += arrival - sent_ns
+            return arrival
+
+    def shift_ns(self, post_ns: int, arrival_ns: int) -> int:
+        """With ``share``: how far the partial sums that came after
+        ``post_ns``, while bytes were ahead of them, push back a transfer
+        posted then and due at ``arrival_ns``."""
+        if not self._shared_at:
+            return 0
+        with self._lock:
+            at, run = self._shared_at, self._shared_sum
+            first = bisect.bisect_left(at, post_ns)
+            total = 0
+            while True:
+                last = bisect.bisect_left(at, arrival_ns + total)
+                pushed = run[max(last, first)] - run[first]
+                if pushed == total:
+                    return total
+                total = pushed
+
     def backlog_ns(self, now_ns: int | None = None) -> int:
         """How long the bytes taken so far still hold the link at ``now_ns``
         (default: now): what a transfer issued then waits before its own
@@ -125,7 +198,9 @@ def pacer_from_env(prefix: str) -> LinkPacer | None:
     if mbit <= 0:
         return None
     burst = int(float(os.environ.get(f"{prefix}_PACE_BURST", "0") or 0))
-    return LinkPacer(mbit, burst)
+    share = float(os.environ.get(f"{prefix}_PACE_SHARE", "0") or 0)
+    queue_ms = float(os.environ.get(f"{prefix}_PACE_QUEUE_MS", "6.5") or 0)
+    return LinkPacer(mbit, burst, share, int(queue_ms * 1e6) if share else 0)
 
 
 def stamp(notif: bytes, arrival_ns: int, nbytes: int | None = None) -> bytes:

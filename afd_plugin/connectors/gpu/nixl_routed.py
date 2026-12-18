@@ -1373,6 +1373,15 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 body, arrival, nbytes = link_pacer.split_bytes(notif)
                 if held is not None and arrival is not None:
                     if nbytes and (recv := _kv_recv_link()) is not None:
+                        if getattr(recv, "share", 0) and self._pacer is not None:
+                            # VLLM_NIXL_KV_RECV_PACE_SHARE: a share of the link
+                            # next to the KV READs; the peer sends at this
+                            # rank's own pace setting.
+                            arrival = recv.share_arrival_ns(
+                                nbytes, arrival, self._pacer.rate
+                            )
+                            held.append((arrival, name, body))
+                            continue
                         # On the inbound link from when its first byte would
                         # have come, behind what the link carries before.
                         start = arrival - int(nbytes / recv.rate)
