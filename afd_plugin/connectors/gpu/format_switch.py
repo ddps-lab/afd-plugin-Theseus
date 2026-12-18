@@ -59,7 +59,11 @@ Rules:
   position the rank wants (``pull_pacer.two_slo_decision()``, kept as it is
   with ``ACT=0``); the rank sends it with its dispatches, the FFN ranks
   return the last one wanted (``on_agreed``) and every rank uses it from its
-  next step on.
+  next step on. ``VLLM_NIXL_KV_PULL_PACE_IDLE_WANT=1``: a step without a new
+  decision of the paced KV pull (a data-parallel rank's dummy step, which
+  runs no KV connector) wants the most accurate position, so that an idle
+  rank does not hold the others at the position of its last real step (0,
+  default: it sends that position).
 * ``<module>:<function>``: ``function(ctx: SwitchContext) -> int`` (a level
   index), imported once.
 
@@ -198,6 +202,9 @@ class FormatSwitch:
         self._kv_step = -1
         self._kv_pos = 0
         self.want = 0
+        # IDLE_WANT: the paced KV pull's decision count at the last step.
+        self._idle_want = os.environ.get("VLLM_NIXL_KV_PULL_PACE_IDLE_WANT", "0") == "1"
+        self._kv_decisions = -1
         self._agreed: int | None = None
         # Live report: dispatches per level and bytes since the last line.
         self._window_start = time.monotonic_ns()
@@ -321,7 +328,14 @@ class FormatSwitch:
                     d.tpot_room if d is not None else "-",
                     d.steps if d is not None else "-",
                 )
-            self.want = d.want if d is not None else pos
+            if d is None:
+                self.want = pos
+            elif self._idle_want and d.steps == self._kv_decisions:
+                self.want = 0
+            else:
+                self.want = d.want
+            if d is not None:
+                self._kv_decisions = d.steps
             self._kv_pos = pos
         if self._order is None:
             return self._kv_pos

@@ -122,11 +122,13 @@ def test_connector_settings_take_the_levels_and_the_switch() -> None:
 # (agreed_level) with the partial sums to the ranks that sent them rows, and
 # every rank uses it from its next step on. The FFN ranks refuse a stage whose
 # rows come in several levels, so the ranks must pick the same level.
-def _two_slo_ranks(monkeypatch, wants, has_rows, steps=6, layers=3, stages=3):
+def _two_slo_ranks(monkeypatch, wants, has_rows, steps=6, layers=3, stages=3, real=None):
     """Run ``len(wants)`` ranks' switches through ``steps`` steps;
     ``wants[r](step)``: the position rank r's paced KV pull wants,
-    ``has_rows[r](step)``: whether it sends rows. Returns the levels per step
-    and rank and the stages whose rows came in several levels."""
+    ``has_rows[r](step)``: whether it sends rows, ``real[r](step)``: whether
+    the step runs its KV connector (else a dummy step: the pacer's decision
+    stays that of its last real step). Returns the levels per step and rank
+    and the stages whose rows came in several levels."""
     from types import SimpleNamespace
 
     from afd_plugin.connectors.gpu.nixl_routed import agreed_level
@@ -134,10 +136,18 @@ def _two_slo_ranks(monkeypatch, wants, has_rows, steps=6, layers=3, stages=3):
     monkeypatch.setenv("VLLM_NIXL_KV_PULL_PACE", "two_slo")
     names = ["bf16", "int8", "nvfp4"]
     switches = []
+    real = real or [lambda step: True] * len(wants)
+
+    def decision(switch, want, is_real):
+        done = [k for k in range(switch.step + 1) if is_real(k)]
+        return SimpleNamespace(
+            want=want(done[-1] if done else 0), tpot_room=0, steps=len(done)
+        )
+
     for rank, want in enumerate(wants):
         switch = FormatSwitch(names, {"rule": "two_slo", "log_s": 0}, None, rank)
         switch._kv_decision = (
-            lambda s=switch, w=want: SimpleNamespace(want=w(s.step), tpot_room=0, steps=0)
+            lambda s=switch, w=want, x=real[rank]: decision(s, w, x)
         )
         switches.append(switch)
     levels: list[list[set[int]]] = [[set() for _ in wants] for _ in range(steps)]
@@ -195,3 +205,38 @@ def test_two_slo_rank_without_rows_keeps_up(monkeypatch):
         has_rows=[lambda s: True, lambda s: s != 2],
     )
     assert mixed == []
+
+
+# Rank 1 has one real step that wants nvfp4 (step 1), then only dummy steps
+# (an idle data-parallel rank): its pacer's decision stays that of step 1.
+_IDLE = dict(
+    wants=[lambda step: 0, lambda step: 2 if step == 1 else 0],
+    has_rows=[lambda step: True] * 2,
+    real=[lambda step: True, lambda step: step <= 1],
+)
+
+
+def test_two_slo_idle_rank_holds_its_last_want(monkeypatch):
+    monkeypatch.delenv("VLLM_NIXL_KV_PULL_PACE_IDLE_WANT", raising=False)
+    levels, mixed = _two_slo_ranks(monkeypatch, **_IDLE)
+    assert [lv[0] for lv in levels] == [{0}, {0}, {2}, {2}, {2}, {2}]
+    assert not mixed
+
+
+def test_two_slo_idle_want_lets_the_others_go_back(monkeypatch):
+    monkeypatch.setenv("VLLM_NIXL_KV_PULL_PACE_IDLE_WANT", "1")
+    levels, mixed = _two_slo_ranks(monkeypatch, **_IDLE)
+    # Step 2 uses what step 1 agreed (nvfp4); rank 1's dummy step 2 wants
+    # bf16, so both ranks are back at bf16 from step 3 on.
+    assert [lv[0] for lv in levels] == [{0}, {0}, {2}, {0}, {0}, {0}]
+    assert all(lv[0] == lv[1] for lv in levels)
+    assert not mixed
+
+
+def test_two_slo_idle_want_changes_nothing_without_dummy_steps(monkeypatch):
+    wants = [lambda step: 2 if step in (1, 2) else 0, lambda step: 1 if step == 3 else 0]
+    has_rows = [lambda step: True] * 2
+    monkeypatch.delenv("VLLM_NIXL_KV_PULL_PACE_IDLE_WANT", raising=False)
+    off = _two_slo_ranks(monkeypatch, wants, has_rows)
+    monkeypatch.setenv("VLLM_NIXL_KV_PULL_PACE_IDLE_WANT", "1")
+    assert _two_slo_ranks(monkeypatch, wants, has_rows) == off
