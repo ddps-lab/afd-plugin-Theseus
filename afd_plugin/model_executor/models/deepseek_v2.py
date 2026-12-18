@@ -84,6 +84,11 @@ _ROUTER_PLAIN_TOPK = os.environ.get("AFD_ROUTER_PLAIN_TOPK", "0") == "1"
 # MoE layer from CUDA graphs (segment_graphs.py) instead of launching their ops
 # one by one; the host steps of the layer stay eager.
 _ATTN_GRAPH = os.environ.get("AFD_ATTN_GRAPH", "0") == "1"
+# AFD_ATTN_GRAPH_DELTA=1 (with AFD_ATTN_GRAPH=1): the pre/post-attention
+# graphs also under delta dispatch. A replay runs the post-attention norm
+# without its Python record of the residual h', so the layer records the h'
+# the replay returned.
+_ATTN_GRAPH_DELTA = os.environ.get("AFD_ATTN_GRAPH_DELTA", "0") == "1"
 
 _ATTENTION_ROLE = frozenset(("attention",))
 _FFN_ROLE = frozenset(("ffn",))
@@ -850,6 +855,8 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
         )
         mlp = self.mlp
         assert isinstance(mlp, AFDDeepseekV2RoutedAttentionMoE)
+        if mlp.experts.delta is not None:
+            mlp.experts.record_h_prime(residual)
         return mlp.forward_routed(hidden_states, topk_weights, topk_ids), residual
 
     def _graphed_pre_attention(
@@ -1139,8 +1146,8 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
         graphs and one of pre/post-attention graphs for all the routed MoE
         layers. The layer graphs need the plain GQA attention
         (``DeepseekAttention``), no tensor or sequence parallelism, no delta
-        dispatch, no routing replay and no fp16 (whose overflow scaling the
-        graphed layer leaves out)."""
+        dispatch (unless AFD_ATTN_GRAPH_DELTA), no routing replay and no fp16
+        (whose overflow scaling the graphed layer leaves out)."""
         capture_stream = torch.cuda.Stream()
         shared_graphs = SegmentGraphs("shared_experts", capture_stream)
         layer_graphs = (
@@ -1163,7 +1170,7 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
                 and isinstance(layer.self_attn, native.DeepseekAttention)
                 and mlp.tp_size == 1
                 and not layer.use_sequence_parallel_moe
-                and mlp.experts.delta is None
+                and (mlp.experts.delta is None or _ATTN_GRAPH_DELTA)
                 and not layer.p2p_delta
                 and getattr(mlp.router, "_routing_replay_out", None) is None
                 and vllm_config.model_config.dtype != torch.float16
