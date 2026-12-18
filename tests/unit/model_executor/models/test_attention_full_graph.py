@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""AFD_ATTN_GRAPH_FULL: which stages run their attention from the graph.
+
+Only a decode-only micro-batch (one query token per request) under
+FlashAttention metadata may; every other stage keeps the eager attention op.
+On CUDA, the padding rows of the graph's slots hold -1 (skipped by the KV
+cache write), also while a graph is recorded.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch = pytest.importorskip("torch")
+pytest.importorskip("vllm")
+flash_attn = pytest.importorskip("vllm.v1.attention.backends.flash_attn")
+
+from afd_plugin.model_executor.models import segment_graphs  # noqa: E402
+from afd_plugin.model_executor.models.attention_full_graph import (  # noqa: E402
+    FullAttentionGraphs,
+    decode_graph_inputs,
+)
+from afd_plugin.model_executor.models.segment_graphs import (  # noqa: E402
+    SegmentGraphs,
+)
+
+_REQUIRED_DEFAULTS: dict[str, Any] = {"use_cascade": False, "common_prefix_len": 0}
+
+
+def _metadata(rows: int, query_len: int = 1, width: int = 4, **changes: Any) -> Any:
+    """FlashAttentionMetadata of ``rows`` requests with ``query_len`` tokens
+    each (the fields of the installed vLLM; the others at their defaults)."""
+    cls = flash_attn.FlashAttentionMetadata
+    tokens = rows * query_len
+    values: dict[str, Any] = {
+        "num_actual_tokens": tokens,
+        "max_query_len": query_len,
+        "query_start_loc": torch.arange(0, tokens + 1, query_len, dtype=torch.int32),
+        "max_seq_len": 64,
+        "seq_lens": torch.full((rows,), 10, dtype=torch.int32),
+        "block_table": torch.arange(rows * width, dtype=torch.int32).view(rows, width),
+        "slot_mapping": torch.arange(tokens, dtype=torch.int64),
+    }
+    for field in dataclasses.fields(cls):
+        no_default = (
+            field.default is dataclasses.MISSING
+            and field.default_factory is dataclasses.MISSING
+        )
+        if field.name not in values and no_default:
+            values[field.name] = _REQUIRED_DEFAULTS.get(field.name)
+    values.update(changes)
+    names = {field.name for field in dataclasses.fields(cls)}
+    return cls(**{name: x for name, x in values.items() if name in names})
+
+
+def test_decode_only_micro_batch_runs_from_the_graph() -> None:
+    meta = _metadata(3)
+    slots = torch.arange(5, dtype=torch.int64)  # longer than the rows
+    inputs = decode_graph_inputs(meta, slots, 3)
+    assert inputs is not None
+    seq_lens, block_table, slot_rows = inputs
+    assert seq_lens is meta.seq_lens
+    assert torch.equal(block_table, meta.block_table)
+    assert torch.equal(slot_rows, slots[:3])
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["prefill", "rows", "no_slots", "not_flash", "cascade", "window"],
+)
+def test_other_stages_keep_the_eager_attention(case: str) -> None:
+    meta = _metadata(3)
+    slots = meta.slot_mapping
+    rows = 3
+    if case == "prefill":
+        meta = _metadata(3, query_len=2)
+        slots = meta.slot_mapping
+        rows = 6
+    elif case == "rows":
+        rows = 4
+    elif case == "no_slots":
+        slots = None
+    elif case == "not_flash":
+        meta = object()
+    elif case == "cascade":
+        if not hasattr(meta, "use_cascade"):
+            pytest.skip("no cascade attention in this vLLM")
+        meta.use_cascade = True
+    elif case == "window":
+        meta.sliding_window = (8, 0)
+    assert decode_graph_inputs(meta, slots, rows) is None
+
+
+def test_block_table_of_another_width_keeps_the_eager_attention() -> None:
+    graphs = FullAttentionGraphs(None, max_seq_len=64)  # type: ignore[arg-type]
+    meta = _metadata(2, width=4)
+    assert graphs.inputs(meta, meta.slot_mapping, 2) is not None
+    wider = _metadata(2, width=8)
+    assert graphs.inputs(wider, wider.slot_mapping, 2) is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs")
+def test_padding_slots_are_minus_one_while_recorded_and_replayed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(segment_graphs, "GRAPH_ROW_STEP", 8)
+    graphs = SegmentGraphs("test", torch.cuda.Stream())
+    seen: list[torch.Tensor] = []
+
+    def fn(x: torch.Tensor, slots: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        # Eager runs (buffers, warm-up) see the slots the recording sees.
+        if not torch.cuda.is_current_stream_capturing():
+            seen.append(slots.clone())
+        return (x * 2, slots + 0)
+
+    x = torch.ones(3, 4, device="cuda")
+    slots = torch.tensor([7, 8, 9], dtype=torch.int64, device="cuda")
+    out, out_slots = graphs.run(0, 0, fn, [x, slots], fills={1: -1})
+    assert torch.equal(out, x * 2)
+    assert out_slots.tolist() == [7, 8, 9]
+    assert seen and all((s == -1).all() for s in seen)
+    static_slots = graphs._buffers[(0, 8)][0][1]
+    assert static_slots.tolist() == [7, 8, 9] + [-1] * 5
+    # A later replay with fewer rows refills the padding.
+    graphs.run(0, 0, fn, [x[:2], slots[:2]], fills={1: -1})
+    assert static_slots.tolist() == [7, 8] + [-1] * 6

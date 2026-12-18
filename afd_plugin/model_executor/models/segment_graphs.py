@@ -27,7 +27,8 @@ capture).
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 
 import torch
 from vllm.logger import init_logger
@@ -49,12 +50,19 @@ GRAPH_MIN_FREE_BYTES = int(os.environ.get("AFD_ATTN_GRAPH_MIN_FREE_MIB", "1024")
 class SegmentGraphs:
     """One GPU-only piece of the Attention layer, replayed from CUDA graphs."""
 
-    def __init__(self, name: str, capture_stream: torch.cuda.Stream) -> None:
+    def __init__(
+        self,
+        name: str,
+        capture_stream: torch.cuda.Stream,
+        log_captures: bool = False,
+    ) -> None:
         """``capture_stream``: the side stream the captures run on, one for
         all the instances of a model. cuBLAS keeps a workspace per stream, and
         ``torch.cuda.Stream()`` per capture cycles through a pool of 32
-        streams: up to 32 workspaces (768 MiB measured on an RTX 3090)."""
+        streams: up to 32 workspaces (768 MiB measured on an RTX 3090).
+        ``log_captures``: log every capture with its host time."""
         self.name = name
+        self._log_captures = log_captures
         self._capture_stream = capture_stream
         self._pool: tuple[int, int] | None = None
         self._graphs: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
@@ -73,9 +81,13 @@ class SegmentGraphs:
         slot: int,
         fn: Callable[..., Sequence[torch.Tensor]],
         inputs: Sequence[torch.Tensor],
+        fills: Mapping[int, int] | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """``fn(*inputs)`` from the graph of (``layer_idx``, ``slot``, padded
-        rows). Every input and output has the rows on its first dimension."""
+        rows). Every input and output has the rows on its first dimension.
+        ``fills``: inputs (by index) whose padding rows hold this value instead
+        of stale ones, also while a graph is recorded (e.g. -1 slots, which
+        the KV cache write skips)."""
         rows = int(inputs[0].shape[0])
         if rows == 0:
             return tuple(fn(*inputs))
@@ -96,10 +108,13 @@ class SegmentGraphs:
                     len(self._graphs),
                 )
                 return tuple(fn(*inputs))
-            graph = self._capture(layer_idx, slot, padded, fn, inputs)
+            graph = self._capture(layer_idx, slot, padded, fn, inputs, fills)
         static_in, static_out = self._buffers[(slot, padded)]
         for buf, x in zip(static_in, inputs, strict=True):
             buf[:rows].copy_(x)
+        if fills and rows < padded:
+            for i, value in fills.items():
+                static_in[i][rows:].fill_(value)
         graph.replay()
         return tuple(out[:rows] for out in static_out)
 
@@ -110,12 +125,20 @@ class SegmentGraphs:
         padded: int,
         fn: Callable[..., Sequence[torch.Tensor]],
         inputs: Sequence[torch.Tensor],
+        fills: Mapping[int, int] | None,
     ) -> torch.cuda.CUDAGraph:
+        start = time.perf_counter() if self._log_captures else 0.0
+        fills = fills or {}
         bufs = self._buffers.get((slot, padded))
         if bufs is None:
             static_in = [
-                torch.zeros((padded, *x.shape[1:]), dtype=x.dtype, device=x.device)
-                for x in inputs
+                torch.full(
+                    (padded, *x.shape[1:]),
+                    fills.get(i, 0),
+                    dtype=x.dtype,
+                    device=x.device,
+                )
+                for i, x in enumerate(inputs)
             ]
             static_out = [
                 torch.zeros((padded, *y.shape[1:]), dtype=y.dtype, device=y.device)
@@ -132,6 +155,8 @@ class SegmentGraphs:
                 len(self._graphs),
             )
         static_in, static_out = bufs
+        for i, value in fills.items():
+            static_in[i].fill_(value)
         current = torch.cuda.current_stream()
         side = self._capture_stream
         side.wait_stream(current)
@@ -151,4 +176,15 @@ class SegmentGraphs:
         if self._pool is None:
             self._pool = graph.pool()
         self._graphs[(layer_idx, slot, padded)] = graph
+        if self._log_captures:
+            logger.info(
+                "AFD attention graphs %s: captured layer %d, slot %d, %d rows in "
+                "%.1f ms of host time (%d graphs)",
+                self.name,
+                layer_idx,
+                slot,
+                padded,
+                (time.perf_counter() - start) * 1e3,
+                len(self._graphs),
+            )
         return graph

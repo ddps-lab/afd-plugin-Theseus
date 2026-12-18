@@ -42,6 +42,14 @@ from afd_plugin.delta_dispatch import (
     format_levels_from_vllm_config,
 )
 from afd_plugin.model_executor.models import get_afd_metadata_from_forward_context
+from afd_plugin.model_executor.models.attention_full_graph import (
+    ATTN_FORCE_SPLITS,
+    ATTN_GRAPH_FULL,
+    SLOT_INPUT,
+    FullAttentionGraphs,
+    force_one_split,
+    kv_layer_connector,
+)
 from afd_plugin.model_executor.models.routed_moe import (
     ResidualRecordingRMSNorm,
     RoutedExpertsProxy,
@@ -629,6 +637,9 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
     # AFD_ATTN_GRAPH: (pre-attention, post-attention) graphs shared by the
     # layers, set by the model on the Attention role's eligible layers.
     attn_graphs: tuple[SegmentGraphs, SegmentGraphs] | None = None
+    # AFD_ATTN_GRAPH_FULL: the graphs with the decode attention inside, on the
+    # same layers (attention_full_graph.py).
+    attn_full_graphs: FullAttentionGraphs | None = None
 
     # Patch reason: native DeepSeek constructs both Attention and FFN modules.
     # Patch functionality: construct only the modules owned by the active AFD role.
@@ -839,6 +850,8 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
         post-attention norm + gate + top-k). The attention op (KV cache
         write, attention) and the MoE's host steps stay eager. The first
         layer (no residual yet) runs natively."""
+        if ATTN_FORCE_SPLITS:
+            force_one_split(getattr(getattr(self, "self_attn", None), "attn", None))
         graphs = self.attn_graphs
         if graphs is None or residual is None:
             return super().forward(positions, hidden_states, residual, llama_4_scaling)
@@ -848,6 +861,13 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
         if _STAGE_SUB:
             afd_metadata = get_afd_metadata_from_forward_context()
             mark = getattr(afd_metadata.connector, "stage_mark", None)
+        full = getattr(self, "attn_full_graphs", None)
+        if full is not None:
+            out = self._forward_full_graph(
+                full, slot, mark, positions, hidden_states, residual
+            )
+            if out is not None:
+                return out
         attn = self.self_attn
         q, k, v, residual = pre.run(
             self.layer_idx,
@@ -866,6 +886,64 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
             self._graphed_post_attention,
             [attn_output, residual],
         )
+        mlp = self.mlp
+        assert isinstance(mlp, AFDDeepseekV2RoutedAttentionMoE)
+        if mlp.experts.delta is not None:
+            mlp.experts.record_h_prime(residual)
+        if mark is not None:
+            mark(slot, 6)
+        return mlp.forward_routed(hidden_states, topk_weights, topk_ids), residual
+
+    def _forward_full_graph(
+        self,
+        full: FullAttentionGraphs,
+        slot: int,
+        mark: Any,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """AFD_ATTN_GRAPH_FULL: the graphed layer with its attention op in the
+        graph, or None when this stage's micro-batch is not decode only."""
+        from vllm.model_executor.layers.attention.attention import (
+            get_attention_context,
+        )
+
+        attn_layer = self.self_attn.attn
+        if not full.supported(attn_layer):
+            return None
+        attn_metadata, _, kv_cache, slot_mapping = get_attention_context(
+            attn_layer.layer_name
+        )
+        inputs = full.inputs(attn_metadata, slot_mapping, int(hidden_states.shape[0]))
+        if inputs is None:
+            return None
+        # The KV connector's layer hooks of the eager attention op, around
+        # the replay.
+        connector = kv_layer_connector(attn_metadata)
+        if connector is not None:
+            connector.wait_for_layer_load(attn_layer.layer_name)
+        if mark is not None:
+            mark(slot, 4)
+
+        def layer_fn(*x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            q, k, v, res = self._graphed_pre_attention(x[0], x[1], x[2])
+            attn_output = full.attention(
+                attn_layer, kv_cache, attn_metadata, q, k, v, x[3], x[4], x[5]
+            )
+            return self._graphed_post_attention(attn_output, res)
+
+        hidden_states, residual, topk_weights, topk_ids = full.graphs.run(
+            self.layer_idx,
+            slot,
+            layer_fn,
+            [hidden_states, residual, positions, *inputs],
+            fills={SLOT_INPUT: -1},
+        )
+        if mark is not None:
+            mark(slot, 5)
+        if connector is not None:
+            connector.save_kv_layer(attn_layer.layer_name, kv_cache, attn_metadata)
         mlp = self.mlp
         assert isinstance(mlp, AFDDeepseekV2RoutedAttentionMoE)
         if mlp.experts.delta is not None:
@@ -1169,6 +1247,11 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
             SegmentGraphs("pre_attention", capture_stream),
             SegmentGraphs("post_attention", capture_stream),
         )
+        full_graphs = (
+            FullAttentionGraphs(capture_stream, vllm_config.model_config.max_model_len)
+            if ATTN_GRAPH_FULL
+            else None
+        )
         num_shared = num_layer = 0
         for layer in self.layers:
             if not isinstance(layer, AFDDeepseekV2DecoderLayer):
@@ -1191,14 +1274,19 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
                 and vllm_config.model_config.dtype != torch.float16
             ):
                 layer.attn_graphs = layer_graphs
+                layer.attn_full_graphs = full_graphs
                 num_layer += 1
         logger.info(
             "AFD attention CUDA graphs (AFD_ATTN_GRAPH): shared experts of %d "
             "layers, pre/post-attention pieces of %d layers, rows padded to "
-            "multiples of %d",
+            "multiples of %d; decode attention in the graphs "
+            "(AFD_ATTN_GRAPH_FULL) %s; eager attention with one KV split "
+            "(AFD_ATTN_FORCE_SPLITS) %s",
             num_shared,
             num_layer,
             GRAPH_ROW_STEP,
+            "on" if full_graphs is not None else "off",
+            "on" if ATTN_FORCE_SPLITS else "off",
         )
 
     def _init_delta_dispatch(
