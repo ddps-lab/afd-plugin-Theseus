@@ -337,7 +337,7 @@ STAGELOG_FIELDS = (
 _STAGELOG_RECORD = struct.Struct(f"<{len(STAGELOG_FIELDS)}q")
 # AFD_NIXL_STAGELOG_SUB=1 (with AFD_NIXL_STAGELOG): an Attention stage's host
 # clock at points between its start and its plan wait, appended to
-# <prefix>.sub.<pid>.bin (STAGELOG_SUB_FIELDS: the stage's seq, layer, slot
+# <prefix>-sub.<pid>.bin (STAGELOG_SUB_FIELDS: the stage's seq, layer, slot
 # and start as in its STAGELOG record, then each point in ns after the start,
 # -1 where the stage did not pass it). Points: the combine's KV inbound gap
 # (begin, end), the received rows combined into the delta state and summed
@@ -399,10 +399,11 @@ class _StageLog:
             self._ACTIVE_SLOTS, dtype=torch.int64, pin_memory=device.type == "cuda"
         )
         self._next_active = 0
+        # AFD_NIXL_STAGELOG_SUB: opened at the first record (Attention only).
+        self._sub_path = f"{prefix}-sub.{os.getpid()}.bin" if _STAGELOG_SUB else ""
+        self._sub_flags = flags
         self._sub_fd = -1
         self._sub_out: list[bytes] = []
-        if _STAGELOG_SUB:
-            self._sub_fd = os.open(f"{prefix}.sub.{os.getpid()}.bin", flags, 0o644)
 
     def waited(self) -> int:
         """Time the calling thread has spent in _wait_until (ns)."""
@@ -415,7 +416,7 @@ class _StageLog:
         start = torch.cuda.Event(enable_timing=True)
         start.record(stream)
         stage = _OpenStage(start, time.monotonic_ns(), self.waited(), prev_layer)
-        if self._sub_fd >= 0:
+        if self._sub_path:
             stage.sub = [0] * len(STAGELOG_SUB_MARKS)
         return stage
 
@@ -436,6 +437,8 @@ class _StageLog:
             if len(self._sub_out) < _STAGELOG_SUB_FLUSH:
                 return
             out, self._sub_out = self._sub_out, []
+            if self._sub_fd < 0:
+                self._sub_fd = os.open(self._sub_path, self._sub_flags, 0o644)
         os.write(self._sub_fd, b"".join(out))
 
     def count_active(

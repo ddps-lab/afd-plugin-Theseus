@@ -7,6 +7,7 @@ stage did not pass)."""
 
 from __future__ import annotations
 
+import os
 import time
 
 import pytest
@@ -33,7 +34,6 @@ def test_marks_reach_the_sub_log_in_batches(monkeypatch, tmp_path):
     log = nixl_routed._StageLog(str(tmp_path / "stage"), torch.device("cpu"))
     connector = object.__new__(NixlRoutedAFDConnector)
     connector._open_stages = {}
-    path = next(tmp_path.glob("stage.sub.*.bin"))
     n = nixl_routed._STAGELOG_SUB_FLUSH
     for i in range(n):
         stage = _stage(seq=100 + i, layer=1 + i % 3, slot=i % 3)
@@ -42,8 +42,14 @@ def test_marks_reach_the_sub_log_in_batches(monkeypatch, tmp_path):
             if mark != 5 or i % 2:  # every other stage skips one point
                 connector.stage_mark(stage.fields[2], mark)
         log.add_sub(stage)
-        # Nothing is written until a batch is full.
-        assert path.stat().st_size == (0 if i < n - 1 else n * 88)
+        # Nothing is written (no file) until a batch is full; the stage
+        # records' file names stay apart (p22-stage.<pid>.bin).
+        files = {p.name for p in tmp_path.iterdir()}
+        assert files == {f"stage.{os.getpid()}.bin"} | (
+            {f"stage-sub.{os.getpid()}.bin"} if i == n - 1 else set()
+        )
+    path = tmp_path / f"stage-sub.{os.getpid()}.bin"
+    assert path.stat().st_size == n * 88
     record = nixl_routed._STAGELOG_SUB_RECORD
     assert record.size == 88
     rows = [record.unpack_from(path.read_bytes(), i * record.size) for i in range(n)]
