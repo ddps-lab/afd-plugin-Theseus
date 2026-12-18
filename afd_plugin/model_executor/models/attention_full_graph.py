@@ -67,8 +67,11 @@ def decode_graph_inputs(
         return None
     if attn_metadata.causal is not True:
         return None
+    # vLLM's builder sets (-1, -1) for attention without a window.
+    window = getattr(attn_metadata, "sliding_window", None)
+    if window is not None and tuple(window) != (-1, -1):
+        return None
     for name in (
-        "sliding_window",
         "mm_prefix_range_tensor",
         "rswa_prefix_lens",
         "dcp_context_kv_lens",

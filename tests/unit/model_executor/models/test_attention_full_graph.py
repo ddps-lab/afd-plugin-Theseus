@@ -47,6 +47,8 @@ def _metadata(rows: int, query_len: int = 1, width: int = 4, **changes: Any) -> 
         "seq_lens": torch.full((rows,), 10, dtype=torch.int32),
         "block_table": torch.arange(rows * width, dtype=torch.int32).view(rows, width),
         "slot_mapping": torch.arange(tokens, dtype=torch.int64),
+        # What vLLM's builder sets for attention without a window.
+        "sliding_window": (-1, -1),
     }
     for field in dataclasses.fields(cls):
         no_default = (
