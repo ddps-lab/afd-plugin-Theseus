@@ -89,6 +89,11 @@ _ATTN_GRAPH = os.environ.get("AFD_ATTN_GRAPH", "0") == "1"
 # without its Python record of the residual h', so the layer records the h'
 # the replay returned.
 _ATTN_GRAPH_DELTA = os.environ.get("AFD_ATTN_GRAPH_DELTA", "0") == "1"
+# AFD_NIXL_STAGELOG_SUB=1 (with AFD_NIXL_STAGELOG): the graphed layer marks its
+# attention op and post-attention graph in the connector's stage log.
+_STAGE_SUB = bool(os.environ.get("AFD_NIXL_STAGELOG")) and (
+    os.environ.get("AFD_NIXL_STAGELOG_SUB", "0") == "1"
+)
 
 _ATTENTION_ROLE = frozenset(("attention",))
 _FFN_ROLE = frozenset(("ffn",))
@@ -839,6 +844,10 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
             return super().forward(positions, hidden_states, residual, llama_4_scaling)
         pre, post = graphs
         slot = _current_stage_idx()
+        mark = None
+        if _STAGE_SUB:
+            afd_metadata = get_afd_metadata_from_forward_context()
+            mark = getattr(afd_metadata.connector, "stage_mark", None)
         attn = self.self_attn
         q, k, v, residual = pre.run(
             self.layer_idx,
@@ -846,7 +855,11 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
             self._graphed_pre_attention,
             [hidden_states, residual, positions],
         )
+        if mark is not None:
+            mark(slot, 4)
         attn_output = attn.attn(q, k, v)
+        if mark is not None:
+            mark(slot, 5)
         hidden_states, residual, topk_weights, topk_ids = post.run(
             self.layer_idx,
             slot,
@@ -857,6 +870,8 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
         assert isinstance(mlp, AFDDeepseekV2RoutedAttentionMoE)
         if mlp.experts.delta is not None:
             mlp.experts.record_h_prime(residual)
+        if mark is not None:
+            mark(slot, 6)
         return mlp.forward_routed(hidden_states, topk_weights, topk_ids), residual
 
     def _graphed_pre_attention(

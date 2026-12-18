@@ -335,6 +335,29 @@ STAGELOG_FIELDS = (
     "level",  # format level of the rows
 )
 _STAGELOG_RECORD = struct.Struct(f"<{len(STAGELOG_FIELDS)}q")
+# AFD_NIXL_STAGELOG_SUB=1 (with AFD_NIXL_STAGELOG): an Attention stage's host
+# clock at points between its start and its plan wait, appended to
+# <prefix>.sub.<pid>.bin (STAGELOG_SUB_FIELDS: the stage's seq, layer, slot
+# and start as in its STAGELOG record, then each point in ns after the start,
+# -1 where the stage did not pass it). Points: the combine's KV inbound gap
+# (begin, end), the received rows combined into the delta state and summed
+# (combined, accumulated: the connector's part), the next layer's attention
+# op (begin, end) and its post-attention graph done (the graphed layer only).
+_STAGELOG_SUB = bool(_STAGELOG_PATH) and (
+    os.environ.get("AFD_NIXL_STAGELOG_SUB", "0") == "1"
+)
+STAGELOG_SUB_MARKS = (
+    "kv_gap_begin",
+    "kv_gap_end",
+    "combined",
+    "accumulated",
+    "attn_begin",
+    "attn_end",
+    "post_end",
+)
+STAGELOG_SUB_FIELDS = ("seq", "layer", "slot", "start_ns", *STAGELOG_SUB_MARKS)
+_STAGELOG_SUB_RECORD = struct.Struct(f"<{len(STAGELOG_SUB_FIELDS)}q")
+_STAGELOG_SUB_FLUSH = 64
 
 
 @dataclass
@@ -352,6 +375,9 @@ class _OpenStage:
     # FFN: where its active expert count lands (-1: none), the rows' level.
     active: int = -1
     level: int = 0
+    # Attention, AFD_NIXL_STAGELOG_SUB: host clock at STAGELOG_SUB_MARKS (0:
+    # not passed).
+    sub: list[int] | None = None
 
 
 class _StageLog:
@@ -373,6 +399,10 @@ class _StageLog:
             self._ACTIVE_SLOTS, dtype=torch.int64, pin_memory=device.type == "cuda"
         )
         self._next_active = 0
+        self._sub_fd = -1
+        self._sub_out: list[bytes] = []
+        if _STAGELOG_SUB:
+            self._sub_fd = os.open(f"{prefix}.sub.{os.getpid()}.bin", flags, 0o644)
 
     def waited(self) -> int:
         """Time the calling thread has spent in _wait_until (ns)."""
@@ -384,7 +414,29 @@ class _StageLog:
     def open(self, stream: torch.cuda.Stream, prev_layer: int = -1) -> _OpenStage:
         start = torch.cuda.Event(enable_timing=True)
         start.record(stream)
-        return _OpenStage(start, time.monotonic_ns(), self.waited(), prev_layer)
+        stage = _OpenStage(start, time.monotonic_ns(), self.waited(), prev_layer)
+        if self._sub_fd >= 0:
+            stage.sub = [0] * len(STAGELOG_SUB_MARKS)
+        return stage
+
+    def add_sub(self, stage: _OpenStage) -> None:
+        """AFD_NIXL_STAGELOG_SUB: queue the stage's points (written in
+        batches of _STAGELOG_SUB_FLUSH)."""
+        assert stage.sub is not None and stage.fields is not None
+        start = stage.start_ns
+        record = _STAGELOG_SUB_RECORD.pack(
+            stage.fields[3],
+            stage.fields[1],
+            stage.fields[2],
+            start + self._offset,
+            *[t - start if t else -1 for t in stage.sub],
+        )
+        with self._lock:
+            self._sub_out.append(record)
+            if len(self._sub_out) < _STAGELOG_SUB_FLUSH:
+                return
+            out, self._sub_out = self._sub_out, []
+        os.write(self._sub_fd, b"".join(out))
 
     def count_active(
         self, topk_ids: torch.Tensor, num_experts: int, stream: torch.cuda.Stream
@@ -1596,7 +1648,16 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         waited = stagelog.waited() - stage_open.waited_ns
         stage_open.fields[6] = time.monotonic_ns() - stage_open.start_ns - waited
         stage_open.fields[7] = waited
+        if stage_open.sub is not None:
+            stagelog.add_sub(stage_open)
         stagelog.finish(stage_open.fields, stage_open.start, [stage_open.end, end_full])
+
+    def stage_mark(self, stage: int, mark: int) -> None:
+        """AFD_NIXL_STAGELOG_SUB: the host clock at STAGELOG_SUB_MARKS[mark]
+        for the open stage of ``stage`` (also called by the model)."""
+        stage_open = self._open_stages.get(stage)
+        if stage_open is not None and stage_open.sub is not None:
+            stage_open.sub[mark] = time.monotonic_ns()
 
     def _post_packed(
         self, stage: int, stream: torch.cuda.Stream, post: Callable[[], None]
@@ -1952,6 +2013,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 switch.on_agreed(max(agreed))
         if stagelog is not None:
             self._stage_received(stage)
+        sub = self._open_stages[stage].sub if _STAGELOG_SUB and stagelog else None
         # Gather the result regions of the stage back into the packed
         # (``plan.perm``) order, on the GPU.
         rows_per_region = self.max_tokens
@@ -1985,7 +2047,11 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             # the head of its region (the row size of this MoE layer); rebuilt
             # in fp32, they go into its states as they are, and are summed in
             # the model dtype.
+            if sub is not None:
+                sub[0] = time.monotonic_ns()
             _kv_inbound_gap(sum(counts) * row_bytes)
+            if sub is not None:
+                sub[1] = time.monotonic_ns()
             data = torch.empty(
                 sum(counts) * row_bytes, dtype=torch.uint8, device=self.device
             )
@@ -2010,7 +2076,11 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             back = partials.to(self._results.dtype)
         else:
             row_bytes = plain_row_bytes
+            if sub is not None:
+                sub[0] = time.monotonic_ns()
             _kv_inbound_gap(sum(counts) * row_bytes)
+            if sub is not None:
+                sub[1] = time.monotonic_ns()
             back = torch.empty(
                 (sum(counts), self._results.shape[1]),
                 dtype=self._results.dtype,
@@ -2031,12 +2101,16 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 if packed.flat.is_cuda:
                     packed.flat.record_stream(torch.cuda.current_stream(self.device))
                 state.after_combine(packed, sent, back)
+        if sub is not None:
+            sub[2] = time.monotonic_ns()
         output = torch.empty_like(ref_tensor)
         if plan.perm.is_cuda:
             # ``perm`` was allocated on the communication stream; the plan
             # may be released before the compute stream reads it below.
             plan.perm.record_stream(torch.cuda.current_stream(self.device))
         self.engine.combine_accumulate(plan, back, output)
+        if sub is not None:
+            sub[3] = time.monotonic_ns()
         return output
 
     # ------------------------------------------------------- ffn data path
