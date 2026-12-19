@@ -1091,7 +1091,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         logger.info(
             "NIXL routed AFD connector ready: role=%s world_rank=%d peers=%s "
             "region_rows=%d slots=%d backend=%s progress_thread=%s "
-            "serial_writes=%s eager_notif=%s send_thread=%s host_gather=%s",
+            "serial_writes=%s eager_notif=%s send_thread=%s host_gather=%s "
+            "pack_direct=%s",
             self.afd_config.role,
             self.world_rank,
             list(self._peer_agents),
@@ -1103,6 +1104,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             _EAGER_NOTIF,
             _SEND_THREAD,
             _HOST_GATHER,
+            _PACK_DIRECT,
         )
         if _DEBUG:
             # kill -USR1 <pid>: every thread's stack, the process keeps running.
