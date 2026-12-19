@@ -923,6 +923,12 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
         connector = kv_layer_connector(attn_metadata)
         if connector is not None:
             connector.wait_for_layer_load(attn_layer.layer_name)
+        verifier = full.verifier
+        if verifier is not None:
+            eager = self._forward_eager_reference(
+                slot, positions, hidden_states, residual
+            )
+            eager_kv = verifier.cache_entries(kv_cache, inputs[2])
         if mark is not None:
             mark(slot, 4)
 
@@ -942,6 +948,15 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
         )
         if mark is not None:
             mark(slot, 5)
+        if verifier is not None:
+            verifier.check(
+                self.layer_idx,
+                slot,
+                eager,
+                (hidden_states, residual, topk_weights, topk_ids),
+                eager_kv,
+                verifier.cache_entries(kv_cache, inputs[2]),
+            )
         if connector is not None:
             connector.save_kv_layer(attn_layer.layer_name, kv_cache, attn_metadata)
         mlp = self.mlp
@@ -951,6 +966,32 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
         if mark is not None:
             mark(slot, 6)
         return mlp.forward_routed(hidden_states, topk_weights, topk_ids), residual
+
+    def _forward_eager_reference(
+        self,
+        slot: int,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """AFD_ATTN_GRAPH_FULL_VERIFY: the outputs of the path without
+        AFD_ATTN_GRAPH_FULL (the replays copy their inputs, which stay as they
+        are), cloned."""
+        pre, post = self.attn_graphs
+        q, k, v, res = pre.run(
+            self.layer_idx,
+            slot,
+            self._graphed_pre_attention,
+            [hidden_states, residual, positions],
+        )
+        attn_output = self.self_attn.attn(q, k, v)
+        out = post.run(
+            self.layer_idx,
+            slot,
+            self._graphed_post_attention,
+            [attn_output, res],
+        )
+        return tuple(x.clone() for x in out)
 
     def _graphed_pre_attention(
         self,
@@ -1281,12 +1322,16 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
             "layers, pre/post-attention pieces of %d layers, rows padded to "
             "multiples of %d; decode attention in the graphs "
             "(AFD_ATTN_GRAPH_FULL) %s; eager attention with one KV split "
-            "(AFD_ATTN_FORCE_SPLITS) %s",
+            "(AFD_ATTN_FORCE_SPLITS) %s; replays checked against the eager "
+            "path (AFD_ATTN_GRAPH_FULL_VERIFY) %s",
             num_shared,
             num_layer,
             GRAPH_ROW_STEP,
             "on" if full_graphs is not None else "off",
             "on" if ATTN_FORCE_SPLITS else "off",
+            "on"
+            if full_graphs is not None and full_graphs.verifier is not None
+            else "off",
         )
 
     def _init_delta_dispatch(

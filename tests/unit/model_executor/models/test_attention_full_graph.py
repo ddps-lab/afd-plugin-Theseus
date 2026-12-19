@@ -25,6 +25,7 @@ flash_attn = pytest.importorskip("vllm.v1.attention.backends.flash_attn")
 from afd_plugin.model_executor.models import segment_graphs  # noqa: E402
 from afd_plugin.model_executor.models.attention_full_graph import (  # noqa: E402
     FullAttentionGraphs,
+    FullGraphVerifier,
     decode_graph_inputs,
 )
 from afd_plugin.model_executor.models.segment_graphs import (  # noqa: E402
@@ -133,3 +134,33 @@ def test_padding_slots_are_minus_one_while_recorded_and_replayed(
     # A later replay with fewer rows refills the padding.
     graphs.run(0, 0, fn, [x[:2], slots[:2]], fills={1: -1})
     assert static_slots.tolist() == [7, 8] + [-1] * 6
+
+
+def test_verifier_reads_the_entries_the_kv_cache_write_put_at_the_slots() -> None:
+    """The entries compared are where FlashAttention's cache write puts a
+    token's K and V (logical shape blocks, KV heads, block size, 2 x head)."""
+    blocks, heads, block_size, head = 3, 2, 4, 3
+    kv_cache = torch.zeros(blocks, heads, block_size, 2 * head)
+    key_cache, value_cache = kv_cache.transpose(1, 2).split(head, dim=-1)
+    key_cache[1, 1] = 1.0  # slot 5
+    value_cache[1, 1] = 2.0
+    entries = FullGraphVerifier.cache_entries(kv_cache, torch.tensor([5, -1]))
+    assert entries.shape == (1, heads, 2 * head)
+    assert torch.equal(entries[0, :, :head], torch.ones(heads, head))
+    assert torch.equal(entries[0, :, head:], torch.full((heads, head), 2.0))
+
+
+def test_verifier_counts_stages_by_padded_rows_and_mismatches() -> None:
+    """A replay equal to the eager path passes; a differing output or cache
+    entry is a mismatch. Stages are counted on the first layer checked."""
+    verifier = FullGraphVerifier()
+    out = (torch.ones(3, 2), torch.ones(3, 2), torch.ones(3, 1), torch.zeros(3, 1))
+    kv = torch.ones(3, 2, 4)
+    assert verifier.check(1, 0, out, out, kv, kv)
+    assert verifier.check(2, 0, out, out, kv, kv)
+    other = (out[0], out[1], out[2], torch.ones(3, 1, dtype=torch.int32))
+    assert not verifier.check(1, 1, out, other, kv, kv)
+    assert not verifier.check(2, 1, out, out, kv, kv + 1)
+    assert (verifier.stages, verifier.replays) == (2, 4)
+    assert verifier.stages_by_rows == {8: 2}
+    assert (verifier.mismatches, verifier.kv_mismatches) == (2, 1)

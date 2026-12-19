@@ -16,22 +16,39 @@ rows, cascade attention, another backend) runs as before.
 
 FlashAttention 2 picks its KV split count from the batch when called eagerly
 (``num_splits`` 0); a graph keeps the count it was recorded with, so the graph
-runs one split. AFD_ATTN_FORCE_SPLITS=1 (a test switch) makes the eager
-attention run one split too, so that both paths compute the same.
+runs one split. AFD_ATTN_FORCE_SPLITS=1 makes the eager attention run one
+split too, so that both paths compute the same.
+
+AFD_ATTN_GRAPH_FULL_VERIFY=1 (a test switch, with AFD_ATTN_GRAPH_FULL) checks
+every replay against the eager path on the same inputs.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import os
+import threading
+from collections.abc import Sequence
 from typing import Any
 
 import torch
+from vllm.logger import init_logger
 
-from afd_plugin.model_executor.models.segment_graphs import SegmentGraphs
+from afd_plugin.model_executor.models.segment_graphs import (
+    GRAPH_ROW_STEP,
+    SegmentGraphs,
+)
+
+logger = init_logger(f"vllm.{__name__}")
 
 ATTN_GRAPH_FULL = os.environ.get("AFD_ATTN_GRAPH_FULL", "0") == "1"
 ATTN_FORCE_SPLITS = os.environ.get("AFD_ATTN_FORCE_SPLITS", "0") == "1"
+ATTN_GRAPH_FULL_VERIFY = os.environ.get("AFD_ATTN_GRAPH_FULL_VERIFY", "0") == "1"
+# Verification: mismatches logged one by one (then every 100th), and a
+# summary every this many checked replays.
+VERIFY_LOG_MISMATCHES = 10
+VERIFY_LOG_EVERY = 1000
+VERIFY_OUTPUTS = ("hidden_states", "residual", "topk_weights", "topk_ids")
 # KV splits of the graphed FlashAttention call.
 GRAPH_SPLITS = 1
 # Index of the slots among the graph inputs (hidden states, residual,
@@ -129,6 +146,7 @@ class FullAttentionGraphs:
         self._supported: dict[str, bool] = {}
         self._block_table_width: int | None = None
         self._query_start: dict[tuple[torch.device, int], torch.Tensor] = {}
+        self.verifier = FullGraphVerifier() if ATTN_GRAPH_FULL_VERIFY else None
 
     def supported(self, attn_layer: Any) -> bool:
         """FlashAttention 2 decoder attention with nothing the graph leaves
@@ -215,6 +233,103 @@ class FullAttentionGraphs:
                 rows + 1, dtype=torch.int32, device=device
             )
         return loc
+
+
+class FullGraphVerifier:
+    """AFD_ATTN_GRAPH_FULL_VERIFY: before each replay the layer also runs the
+    eager path (pre-attention graph, the attention op, post-attention graph)
+    on the same inputs; the replay's outputs and the cache entries it wrote
+    must equal the eager ones bit for bit. Both paths write the same token's
+    K and V into the same slots, the eager one first, and each attention
+    reads the entries it wrote itself. Mismatches are counted and logged; the
+    server goes on with the replay's outputs."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._first_layer: int | None = None
+        self.replays = 0
+        self.stages = 0
+        self.stages_by_rows: dict[int, int] = {}
+        self.mismatches = 0
+        self.kv_mismatches = 0
+
+    @staticmethod
+    def cache_entries(
+        kv_cache: torch.Tensor, slot_mapping: torch.Tensor
+    ) -> torch.Tensor:
+        """The K and V entries at the slots (-1: none) of a FlashAttention
+        cache of logical shape (blocks, KV heads, block size, 2 x head size)."""
+        slots = slot_mapping.long()
+        slots = slots[slots >= 0]
+        block_size = kv_cache.shape[2]
+        return kv_cache.transpose(1, 2)[slots // block_size, slots % block_size]
+
+    def check(
+        self,
+        layer_idx: int,
+        slot: int,
+        eager: Sequence[torch.Tensor],
+        replay: Sequence[torch.Tensor],
+        eager_kv: torch.Tensor,
+        replay_kv: torch.Tensor,
+    ) -> bool:
+        """Count one replay; True when it equals the eager path."""
+        rows = int(replay[0].shape[0])
+        padded = -(-rows // GRAPH_ROW_STEP) * GRAPH_ROW_STEP
+        bad = [
+            i
+            for i, (a, b) in enumerate(zip(eager, replay, strict=True))
+            if not torch.equal(a, b)
+        ]
+        kv_bad = not torch.equal(eager_kv, replay_kv)
+        with self._lock:
+            if self._first_layer is None:
+                self._first_layer = layer_idx
+            self.replays += 1
+            if layer_idx == self._first_layer:
+                self.stages += 1
+                self.stages_by_rows[padded] = self.stages_by_rows.get(padded, 0) + 1
+            if bad or kv_bad:
+                self.mismatches += 1
+                self.kv_mismatches += kv_bad
+            n_bad = self.mismatches
+            summary = self.replays % VERIFY_LOG_EVERY == 0 or self.replays == 1
+            if summary:
+                stats = self._summary()
+        if (bad or kv_bad) and (n_bad <= VERIFY_LOG_MISMATCHES or n_bad % 100 == 0):
+            diffs = ", ".join(
+                f"{VERIFY_OUTPUTS[i]} {_max_diff(eager[i], replay[i])}" for i in bad
+            )
+            logger.warning(
+                "AFD attention graphs verify: mismatch %d at layer %d, slot %d, "
+                "%d rows (padded %d): %s; KV entries %s",
+                n_bad,
+                layer_idx,
+                slot,
+                rows,
+                padded,
+                diffs or "outputs equal",
+                _max_diff(eager_kv, replay_kv) if kv_bad else "equal",
+            )
+        if summary:
+            logger.info("AFD attention graphs verify: %s", stats)
+        return not (bad or kv_bad)
+
+    def _summary(self) -> str:
+        rows = " ".join(f"{r}:{n}" for r, n in sorted(self.stages_by_rows.items()))
+        return (
+            f"{self.stages} stages ({self.replays} layer replays), stages by "
+            f"padded rows {rows}, mismatches {self.mismatches} "
+            f"(KV entries {self.kv_mismatches})"
+        )
+
+
+def _max_diff(a: torch.Tensor, b: torch.Tensor) -> str:
+    if a.shape != b.shape:
+        return f"shape {tuple(a.shape)} vs {tuple(b.shape)}"
+    if not a.is_floating_point():
+        return f"{int((a != b).sum())} of {a.numel()} differ"
+    return f"max |diff| {float((a.float() - b.float()).abs().max()):.3e}"
 
 
 def _supported(attn_layer: Any) -> bool:
