@@ -16,6 +16,13 @@ from afd_plugin.connectors import (
     AFDDPMetadata,
     AFDForwardContextMetadata,
 )
+from afd_plugin.connectors.metadata import CTRL_FIXED_MSG
+
+# AFD_CTRL_FIXED_MSG: the micro-batch DP metadata built for the step's
+# control payload, handed to AFDUBatchWrapper through the forward context so
+# it is not built a second time (the wrapper drops the key before it copies
+# the context's kwargs into the micro-batch contexts).
+UBATCH_DP_METADATA_KEY = "afd_ubatch_dp_metadata"
 
 
 class AFDMetadataProviderMixin:
@@ -92,12 +99,14 @@ class AFDMetadataProviderMixin:
         )
 
         if ubatch_slices and len(ubatch_slices) > 1:
+            ubatch_dp_metadata = build_ubatch_dp_metadata_list(
+                self.vllm_config, ubatch_slices
+            )
             dp_metadata_list = {
-                idx: metadata
-                for idx, metadata in enumerate(
-                    build_ubatch_dp_metadata_list(self.vllm_config, ubatch_slices),
-                )
+                idx: metadata for idx, metadata in enumerate(ubatch_dp_metadata)
             }
+            if CTRL_FIXED_MSG:
+                self._afd_sent_ubatch_dp_metadata = (ubatch_slices, ubatch_dp_metadata)
         else:
             dp_metadata = self._ensure_dp_metadata(dp_metadata)
             dp_metadata_list = {0: dp_metadata}
@@ -222,6 +231,11 @@ class AFDMetadataProviderMixin:
         if padded_graph_tokens is not None and not ubatch_slices:
             dp_metadata = self.build_capture_dp_metadata(padded_graph_tokens)
         self.send_dp_metadata(dp_metadata, ubatch_slices)
+        if CTRL_FIXED_MSG:
+            sent = getattr(self, "_afd_sent_ubatch_dp_metadata", None)
+            self._afd_sent_ubatch_dp_metadata = None
+            if sent is not None and sent[0] is ubatch_slices:
+                forward_context.additional_kwargs[UBATCH_DP_METADATA_KEY] = sent[1]
 
     def _next_afd_transaction_id(self) -> str:
         counter = self._afd_transaction_counter
@@ -320,5 +334,6 @@ def build_ubatch_dp_metadata_list(
 
 __all__ = [
     "AFDMetadataProviderMixin",
+    "UBATCH_DP_METADATA_KEY",
     "build_ubatch_dp_metadata_list",
 ]

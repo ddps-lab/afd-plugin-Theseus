@@ -25,7 +25,11 @@ from vllm.v1.worker.ubatching import make_ubatch_contexts
 from afd_plugin import hostlog
 from afd_plugin.config import is_afd_active
 from afd_plugin.connectors import AFDForwardContextMetadata
-from afd_plugin.v1.worker.attention_metadata import build_ubatch_dp_metadata_list
+from afd_plugin.connectors.metadata import CTRL_FIXED_MSG
+from afd_plugin.v1.worker.attention_metadata import (
+    UBATCH_DP_METADATA_KEY,
+    build_ubatch_dp_metadata_list,
+)
 
 
 class AFDUBatchWrapper(UBatchWrapper):
@@ -90,10 +94,19 @@ class AFDUBatchWrapper(UBatchWrapper):
             parent_additional_kwargs = dict(forward_context.additional_kwargs)
 
         num_tokens = sum(int(ubatch_slice.num_tokens) for ubatch_slice in ubatch_slices)
-        dp_metadata = build_ubatch_dp_metadata_list(
-            self.vllm_config,
-            ubatch_slices,
+        # AFD_CTRL_FIXED_MSG: reuse the list the control payload was built from,
+        # and drop it from the context before its kwargs reach the micro-batch
+        # contexts (_make_ubatch_metadata copies them).
+        dp_metadata = (
+            forward_context.additional_kwargs.pop(UBATCH_DP_METADATA_KEY, None)
+            if CTRL_FIXED_MSG
+            else None
         )
+        if dp_metadata is None or len(dp_metadata) != len(ubatch_slices):
+            dp_metadata = build_ubatch_dp_metadata_list(
+                self.vllm_config,
+                ubatch_slices,
+            )
         # ### PATCH END: install AFD metadata before splitting ubatches.
 
         if (

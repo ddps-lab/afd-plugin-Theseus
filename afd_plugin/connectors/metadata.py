@@ -6,18 +6,41 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import struct
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
+import numpy as np
 import torch
 from vllm.forward_context import DPMetadata
+from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from torch.distributed.distributed_c10d import ProcessGroup
 
     from afd_plugin.connectors.base import AFDConnectorBase
+
+logger = init_logger(f"vllm.{__name__}")
+
+# AFD_CTRL_FIXED_MSG=1: every control payload travels as one fixed-size
+# message per destination (CONTROL_MSG_BYTES bytes: the payload length as a
+# little-endian int64, the payload, zero padding) instead of a size message
+# followed by the payload. On a CUDA device the sender stages it in a pinned
+# host buffer and copies it with non_blocking=True, so the host does not wait
+# for the work already queued on the stream (a pageable copy synchronizes
+# it); the receiver gets the whole message at once and reads the length from
+# its first 8 bytes. The payload bytes, the group, the ranks and the order of
+# the messages are the same as without it. The Attention and FFN processes
+# must read the same value (the receive size depends on it); each logs
+# "AFD control messages: fixed=<True|False>" once. Unset or 0: the two-message
+# path.
+CTRL_FIXED_MSG = os.environ.get("AFD_CTRL_FIXED_MSG", "0") == "1"
+CONTROL_MSG_BYTES = 4096
+_CONTROL_LEN = struct.Struct("<q")
+CONTROL_MAX_PAYLOAD_BYTES = CONTROL_MSG_BYTES - _CONTROL_LEN.size
 
 
 @dataclass(slots=True)
@@ -393,9 +416,22 @@ def send_control_payload(
 
     The payload is sent as two messages: a ``long`` size tensor followed by the
     ``uint8`` object tensor, both staged on ``device`` so the caller controls
-    whether the backend transport sees CUDA/NPU or CPU tensors.
+    whether the backend transport sees CUDA/NPU or CPU tensors. With
+    ``AFD_CTRL_FIXED_MSG=1`` it is one fixed-size message per destination
+    instead (``pack_control_message``), staged without waiting for the device.
     """
     object_bytes = encode_control_payload(payload)
+    dsts = [dst] if isinstance(dst, int) else dst
+    _log_control_mode()
+    if CTRL_FIXED_MSG:
+        sender = _CONTROL_SENDERS.get(str(device))
+        if sender is None:
+            sender = _FixedControlSender(device)
+            _CONTROL_SENDERS[str(device)] = sender
+        message = sender.stage(object_bytes)
+        for d in dsts:
+            torch.distributed.send(message, dst=d, group=group)
+        return
     object_tensor_cpu = torch.frombuffer(bytearray(object_bytes), dtype=torch.uint8)
     object_tensor = object_tensor_cpu.to(device)
     size_tensor = torch.tensor(
@@ -403,7 +439,6 @@ def send_control_payload(
         dtype=torch.long,
         device=device,
     )
-    dsts = [dst] if isinstance(dst, int) else dst
     for d in dsts:
         torch.distributed.send(size_tensor, dst=d, group=group)
         torch.distributed.send(object_tensor, dst=d, group=group)
@@ -416,6 +451,14 @@ def recv_control_payload(
     device: torch.device,
 ) -> AFDControlPayload:
     """Receive and decode a DP-metadata payload from ``src`` over ``group``."""
+    _log_control_mode()
+    if CTRL_FIXED_MSG:
+        message = _CONTROL_RECV_BUFFERS.get(str(device))
+        if message is None:
+            message = torch.empty(CONTROL_MSG_BYTES, dtype=torch.uint8, device=device)
+            _CONTROL_RECV_BUFFERS[str(device)] = message
+        torch.distributed.recv(message, src=src, group=group)
+        return decode_control_payload(unpack_control_message(message.cpu().numpy()))
     size_tensor = torch.empty(1, dtype=torch.long, device=device)
     rank_size = torch.distributed.recv(size_tensor, src=src, group=group)
     object_tensor = torch.empty(
@@ -429,7 +472,100 @@ def recv_control_payload(
     return decode_control_payload(object_tensor.cpu().numpy().tobytes())
 
 
+def pack_control_message(object_bytes: bytes, out: np.ndarray) -> None:
+    """Write ``object_bytes`` as a fixed-size control message into ``out``
+    (``CONTROL_MSG_BYTES`` uint8): the length, the bytes, zeros after them."""
+    size = len(object_bytes)
+    if size > CONTROL_MAX_PAYLOAD_BYTES:
+        raise ValueError(
+            f"AFD control payload of {size} bytes does not fit the fixed "
+            f"{CONTROL_MSG_BYTES}-byte message (AFD_CTRL_FIXED_MSG=1)"
+        )
+    end = _CONTROL_LEN.size + size
+    out[: _CONTROL_LEN.size] = np.frombuffer(_CONTROL_LEN.pack(size), dtype=np.uint8)
+    out[_CONTROL_LEN.size : end] = np.frombuffer(object_bytes, dtype=np.uint8)
+    out[end:] = 0
+
+
+def unpack_control_message(message: np.ndarray) -> bytes:
+    """The payload bytes of a message written by ``pack_control_message``."""
+    raw = message.tobytes()
+    if len(raw) != CONTROL_MSG_BYTES:
+        raise RuntimeError(
+            f"AFD control message of {len(raw)} bytes, expected {CONTROL_MSG_BYTES}"
+        )
+    (size,) = _CONTROL_LEN.unpack_from(raw)
+    if not 0 <= size <= CONTROL_MAX_PAYLOAD_BYTES:
+        raise RuntimeError(
+            f"AFD control message carries a payload length of {size} bytes; "
+            "are AFD_CTRL_FIXED_MSG the same on the Attention and FFN sides?"
+        )
+    return raw[_CONTROL_LEN.size : _CONTROL_LEN.size + size]
+
+
+class _FixedControlSender:
+    """The sender's buffers for ``AFD_CTRL_FIXED_MSG`` on one device.
+
+    CUDA: a pinned host buffer, the device buffer the message is sent from,
+    and an event recorded after the non-blocking copy between them. The host
+    buffer is rewritten only once that event has completed (one step later it
+    normally has). The device buffer is safe to overwrite on the next step:
+    with NCCL, ``torch.distributed.send`` returns after making the current
+    stream wait for the send, and the next copy is queued on that stream.
+    Other devices: the message is built in host memory and sent from there
+    (CPU) or copied to the device (others) as the two-message path does.
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = torch.device(device)
+        self.cuda = self.device.type == "cuda"
+        self.host = torch.zeros(
+            CONTROL_MSG_BYTES, dtype=torch.uint8, pin_memory=self.cuda
+        )
+        self.host_np = self.host.numpy()
+        self.wire = (
+            torch.empty(CONTROL_MSG_BYTES, dtype=torch.uint8, device=self.device)
+            if self.device.type != "cpu"
+            else self.host
+        )
+        self.copied: torch.cuda.Event | None = None
+
+    def stage(self, object_bytes: bytes) -> torch.Tensor:
+        """The message carrying ``object_bytes``, ready to send."""
+        if self.copied is not None:
+            self.copied.synchronize()
+        pack_control_message(object_bytes, self.host_np)
+        if self.cuda:
+            self.wire.copy_(self.host, non_blocking=True)
+            if self.copied is None:
+                self.copied = torch.cuda.Event()
+            self.copied.record(torch.cuda.current_stream(self.device))
+        elif self.wire is not self.host:
+            self.wire.copy_(self.host)
+        return self.wire
+
+
+_CONTROL_SENDERS: dict[str, _FixedControlSender] = {}
+_CONTROL_RECV_BUFFERS: dict[str, torch.Tensor] = {}
+_control_mode_logged = False
+
+
+def _log_control_mode() -> None:
+    global _control_mode_logged
+    if not _control_mode_logged:
+        _control_mode_logged = True
+        logger.info(
+            "AFD control messages: fixed=%s (AFD_CTRL_FIXED_MSG; %d bytes per "
+            "destination when True)",
+            CTRL_FIXED_MSG,
+            CONTROL_MSG_BYTES,
+        )
+
+
 __all__ = [
+    "CONTROL_MAX_PAYLOAD_BYTES",
+    "CONTROL_MSG_BYTES",
+    "CTRL_FIXED_MSG",
     "AFDExpertRoutingSpec",
     "AFDTransferState",
     "AFDTransferContext",
