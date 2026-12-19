@@ -600,6 +600,17 @@ _HOST_GATHER = os.environ.get("AFD_NIXL_HOST_GATHER", "1") != "0"
 # expert copies' mask packs as before. Unset or 0: the packing before this
 # setting.
 _PACK_DIRECT = os.environ.get("AFD_NIXL_PACK_DIRECT", "0") == "1"
+# AFD_NIXL_WAIT_AT_PACK=1 (Attention): a stage's dispatch WRITEs are waited
+# for right before the stage writes its next rows into the same send buffers
+# (the next MoE layer, or the next step), not in recv_ffn_output. By the time
+# its partial sums are back the FFN ranks have long had the rows, yet the
+# wait held the micro-batch's turn while UCX finished the WRITEs; at the
+# next pack they are done. The WRITEs' notifications still go out from every
+# host wait's _service_writes, and close() waits for every WRITE. The send
+# buffers are written only in the dispatch_write sections (the attention
+# graphs write their own static buffers). Unset or 0: the wait in
+# recv_ffn_output.
+_WAIT_AT_PACK = os.environ.get("AFD_NIXL_WAIT_AT_PACK", "0") == "1"
 _HOST_GATHER_BYTES_PER_COPY = 64 * 1024
 _HOST_GATHER_JOIN_COPIES = 3
 # AFD_NIXL_PACE_MBIT / AFD_NIXL_PACE_BURST: software link speed limit for
@@ -1096,7 +1107,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             "NIXL routed AFD connector ready: role=%s world_rank=%d peers=%s "
             "region_rows=%d slots=%d backend=%s progress_thread=%s "
             "serial_writes=%s eager_notif=%s send_thread=%s host_gather=%s "
-            "pack_direct=%s",
+            "pack_direct=%s wait_at_pack=%s",
             self.afd_config.role,
             self.world_rank,
             list(self._peer_agents),
@@ -1109,6 +1120,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             _SEND_THREAD,
             _HOST_GATHER,
             _PACK_DIRECT,
+            _WAIT_AT_PACK,
         )
         if _DEBUG:
             # kill -USR1 <pid>: every thread's stack, the process keeps running.
@@ -1768,12 +1780,16 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         # This stage's block of the send buffers: a token is packed once per
         # FFN rank it visits, so a stage packs up to ffn_size * max_tokens
         # rows. Its previous WRITEs were completed in recv_ffn_output before
-        # the stage came round again (and the copy out of its pack buffers
-        # before those WRITEs were posted).
+        # the stage came round again, or (AFD_NIXL_WAIT_AT_PACK) just below
+        # (and the copy out of its pack buffers before those WRITEs were
+        # posted).
         block_rows = self.ffn_size * self.max_tokens
         block = slice(stage * block_rows, (stage + 1) * block_rows)
         send_rows = [t[block] for t in self._rows]
         pack_rows = [t[block] for t in self._pack]
+        if _WAIT_AT_PACK:
+            with _profile_range(f"afd_nixl.dispatch_finish[{stage}]"):
+                self._finish_writes(stage)
         with _profile_range(f"afd_nixl.dispatch_write[{stage}]"):
             # Destination-major packing, as the NCCL engine's dispatch does,
             # into the GPU pack buffers, then copied into the pinned send
@@ -1975,6 +1991,11 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 self.ffn_size,
                 *self._expert_shape,
             )
+        if _WAIT_AT_PACK:
+            # Before anything is written into the stage's send buffers (the
+            # copies, or the kernels of AFD_NIXL_PACK_DIRECT).
+            with _profile_range(f"afd_nixl.dispatch_finish[{stage}]"):
+                self._finish_writes(stage)
         with _profile_range(f"afd_nixl.dispatch_write[{stage}]"):
             if direct:
                 # Rows packed destination-major into the GPU pack buffer and
@@ -2064,8 +2085,9 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 f"ref_tensor has {ref_tensor.shape[0]} rows, stage {stage} "
                 f"dispatched {plan.num_tokens}",
             )
-        with _profile_range(f"afd_nixl.dispatch_finish[{stage}]"):
-            self._finish_writes(stage)
+        if not _WAIT_AT_PACK:
+            with _profile_range(f"afd_nixl.dispatch_finish[{stage}]"):
+                self._finish_writes(stage)
         self._dbg("A wait combine stage=%d seq=%d", stage, plan.seq)
         with _profile_range(f"afd_nixl.combine_wait[{stage}]"):
             notif = f"c{plan.seq}".encode()
