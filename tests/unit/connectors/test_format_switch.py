@@ -122,7 +122,9 @@ def test_connector_settings_take_the_levels_and_the_switch() -> None:
 # (agreed_level) with the partial sums to the ranks that sent them rows, and
 # every rank uses it from its next step on. The FFN ranks refuse a stage whose
 # rows come in several levels, so the ranks must pick the same level.
-def _two_slo_ranks(monkeypatch, wants, has_rows, steps=6, layers=3, stages=3, real=None):
+def _two_slo_ranks(
+    monkeypatch, wants, has_rows, steps=6, layers=3, stages=3, real=None
+):
     """Run ``len(wants)`` ranks' switches through ``steps`` steps;
     ``wants[r](step)``: the position rank r's paced KV pull wants,
     ``has_rows[r](step)``: whether it sends rows, ``real[r](step)``: whether
@@ -146,23 +148,25 @@ def _two_slo_ranks(monkeypatch, wants, has_rows, steps=6, layers=3, stages=3, re
 
     for rank, want in enumerate(wants):
         switch = FormatSwitch(names, {"rule": "two_slo", "log_s": 0}, None, rank)
-        switch._kv_decision = (
-            lambda s=switch, w=want, x=real[rank]: decision(s, w, x)
-        )
+        switch._kv_decision = lambda s=switch, w=want, x=real[rank]: decision(s, w, x)
         switches.append(switch)
     levels: list[list[set[int]]] = [[set() for _ in wants] for _ in range(steps)]
     mixed = []
     for step in range(steps):
         for layer in range(layers):
             for stage in range(stages):
-                sent = [sw.choose(layer, stage, lambda: [100, 50, 30]) for sw in switches]
+                sent = [
+                    sw.choose(layer, stage, lambda: [100, 50, 30]) for sw in switches
+                ]
                 assert all(sw.step == step for sw in switches)
                 for rank, level in enumerate(sent):
                     levels[step][rank].add(level)
                 with_rows = [r for r in range(len(wants)) if has_rows[r](step)]
                 if len({sent[r] for r in with_rows}) > 1:
                     mixed.append((step, layer, stage))
-                agreed = agreed_level([sw.want for sw in switches], switches[0].positions)
+                agreed = agreed_level(
+                    [sw.want for sw in switches], switches[0].positions
+                )
                 for r in with_rows:
                     switches[r].on_agreed(agreed)
     return levels, mixed
@@ -254,7 +258,10 @@ def test_two_slo_idle_want_lets_the_others_go_back(monkeypatch):
 
 
 def test_two_slo_idle_want_changes_nothing_without_dummy_steps(monkeypatch):
-    wants = [lambda step: 2 if step in (1, 2) else 0, lambda step: 1 if step == 3 else 0]
+    wants = [
+        lambda step: 2 if step in (1, 2) else 0,
+        lambda step: 1 if step == 3 else 0,
+    ]
     has_rows = [lambda step: True] * 2
     monkeypatch.delenv("VLLM_NIXL_KV_PULL_PACE_IDLE_WANT", raising=False)
     off = _two_slo_ranks(monkeypatch, wants, has_rows)

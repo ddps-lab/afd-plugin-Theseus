@@ -57,7 +57,7 @@ GRAPH_SPLITS = 1
 SLOT_INPUT = 5
 
 
-def _flash_attention_types() -> tuple[type, type] | None:
+def _flash_attention_types() -> tuple[Any, Any] | None:
     try:
         from vllm.v1.attention.backends.flash_attn import (
             FlashAttentionImpl,

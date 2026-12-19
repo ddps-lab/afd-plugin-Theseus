@@ -862,6 +862,7 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
         mark = None
         if _STAGE_SUB:
             afd_metadata = get_afd_metadata_from_forward_context()
+            assert afd_metadata is not None
             mark = getattr(afd_metadata.connector, "stage_mark", None)
         full = getattr(self, "attn_full_graphs", None)
         if full is not None:
@@ -979,7 +980,9 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
         """AFD_ATTN_GRAPH_FULL_VERIFY: the outputs of the path without
         AFD_ATTN_GRAPH_FULL (the replays copy their inputs, which stay as they
         are), cloned."""
-        pre, post = self.attn_graphs
+        graphs = self.attn_graphs
+        assert graphs is not None
+        pre, post = graphs
         q, k, v, res = pre.run(
             self.layer_idx,
             slot,

@@ -572,10 +572,13 @@ def test_graphed_layer_records_the_eager_h_prime(cpu_config, context, stages):
                 eager_h = proxy.h_prime.pop(stage)
                 assert torch.equal(eager_h, eager[1])
                 # Graphed: the replay leaves no record; the layer records h'.
-                seen = []
-                layer.mlp.forward_routed = lambda h, w, i, p=proxy, s=stage: (
-                    seen.append(p.h_prime.pop(s)) or h
-                )
+                seen: list[torch.Tensor] = []
+
+                def record_h_prime(h, w, i, p=proxy, s=stage, out=seen):
+                    out.append(p.h_prime.pop(s))
+                    return h
+
+                layer.mlp.forward_routed = record_h_prime
                 hidden, residual = adapter.AFDDeepseekV2DecoderLayer.forward(
                     fake, positions, hidden, residual
                 )
