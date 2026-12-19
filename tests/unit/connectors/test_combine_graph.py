@@ -6,6 +6,9 @@ functions (the delta state's ``decode_combine`` / ``after_combine``, the
 engine's ``combine_accumulate``): plain and compressed partial sums, with and
 without delta states, stale values (NaN) in the rows past the counts, token
 counts off the row step, uneven and empty row counts, two and three FFN ranks.
+On a GPU, ``CombineGraphs`` itself (captures, shared pools and buffers, the
+first replay of a graph recorded for another format) against the same eager
+functions.
 """
 
 from __future__ import annotations
@@ -21,7 +24,10 @@ from vllm.distributed.device_communicators.p2p_nccl_all2all import (  # noqa: E4
     P2pAll2AllPlan,
 )
 
-from afd_plugin.connectors.gpu.combine_graph import combine_padded  # noqa: E402
+from afd_plugin.connectors.gpu.combine_graph import (  # noqa: E402
+    CombineGraphs,
+    combine_padded,
+)
 from afd_plugin.delta_dispatch import (  # noqa: E402
     D_INT8,
     D_NVFP4,
@@ -65,10 +71,10 @@ def _state(num_ffn: int) -> AttentionDeltaState:
     )
 
 
-def _engine() -> P2pAll2AllEngine:
+def _engine(device: torch.device | None = None) -> P2pAll2AllEngine:
     engine = object.__new__(P2pAll2AllEngine)
     engine._buffers, engine.capacity = {}, 0
-    engine.device, engine.rank = torch.device("cpu"), 0
+    engine.device, engine.rank = device or torch.device("cpu"), 0
     return engine
 
 
@@ -227,3 +233,110 @@ def test_cpu_connector_runs_eagerly(monkeypatch):
     conn.device = torch.device("cpu")
     plan = SimpleNamespace(num_tokens=4)
     assert conn._combine_graphed(0, plan, [4], torch.zeros(4, 8), None, None) is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+@pytest.mark.parametrize("num_ffn", [2, 3])
+def test_combine_graphs_replay_matches_the_eager_path_cuda(num_ffn):
+    """Stages in an order that goes back to a padded row count seen before,
+    switches the combine format (the first replay of a graph recorded with
+    another format), alternates the two slots and has an FFN rank without
+    rows. Outputs bit for bit with two FFN ranks; with three the eager sum
+    depends on the order of the fp32 atomics, so nearly all values must match
+    (rounding to bf16 after every partial sum, as bf16 atomics do, changes
+    about a fifth of the values of a token with three partial sums). The
+    delta states match bit for bit in both."""
+    dev = torch.device("cuda")
+    gen = torch.Generator().manual_seed(num_ffn)
+    eager_state, graph_state = _state(num_ffn), _state(num_ffn)
+    results = torch.empty(
+        (SLOTS * num_ffn * MAX_TOKENS, HIDDEN), dtype=torch.bfloat16, pin_memory=True
+    )
+    graphs = CombineGraphs(SLOTS, num_ffn, MAX_TOKENS, results, dev)
+    engine = _engine(dev)
+    # (slot, tokens, level, MoE layer position, FFN rank without rows)
+    steps = [
+        (0, 5, 1, 1, None),
+        (1, 13, 1, 1, None),
+        (0, 5, 2, 2, None),
+        (0, 13, 0, 0, None),
+        (1, 3, 2, 3, 0),
+        (0, 5, 1, 1, None),
+        (1, 13, 0, 2, None),
+    ]
+    for slot, tokens, level, pos, empty in steps:
+        torch.cuda.synchronize()
+        results.copy_(_results(gen, num_ffn))
+        order, counts = _order(gen, num_ffn, tokens, empty)
+        order = order.to(dev)
+        packed = eager_state.prepare(MOE_LAYERS[pos], slot, order, tokens, level)
+        graph_state.prepare(MOE_LAYERS[pos], slot, order, tokens, level)
+        n = sum(counts)
+        perm = order[:n] % tokens
+        fmt = graph_state.combine_format(pos, level)
+        size, code, _ = fmt
+        regions = [
+            results[(slot * num_ffn + ffn) * MAX_TOKENS :][:MAX_TOKENS]
+            for ffn in range(num_ffn)
+        ]
+        for ffn, count in enumerate(counts):
+            partial = torch.randn(count, HIDDEN, generator=gen) * 3
+            if size:
+                encode_combine_reference(
+                    code,
+                    partial,
+                    torch.arange(count),
+                    None,
+                    regions[ffn].view(torch.uint8).view(-1)[: count * size],
+                    torch.empty(count, HIDDEN),
+                )
+            else:
+                regions[ffn][:count] = partial.to(results.dtype)
+        plan = P2pAll2AllPlan(
+            slot=slot,
+            num_tokens=tokens,
+            send_counts=[*counts, 0],
+            recv_counts=None,
+            num_send=n,
+            num_recv=None,
+            perm=perm,
+        )
+        if size:
+            data = torch.cat(
+                [
+                    r.view(torch.uint8).view(-1)[: c * size]
+                    for r, c in zip(regions, counts, strict=True)
+                ]
+            ).to(dev)
+            partials = eager_state.decode_combine(slot, data, n, pos, level)
+            eager_state.after_combine(packed, n, partials)
+            back = partials.to(results.dtype)
+        else:
+            back = torch.cat([r[:c] for r, c in zip(regions, counts, strict=True)]).to(
+                dev
+            )
+            eager_state.after_combine(packed, n, back)
+        eager = torch.empty(tokens, HIDDEN, dtype=torch.bfloat16, device=dev)
+        engine.combine_accumulate(plan, back, eager)
+        out = graphs.run(
+            slot,
+            counts,
+            tokens,
+            perm,
+            torch.bfloat16,
+            fmt,
+            graph_state.combine_formats(),
+            graph_state.state_rows(slot),
+            graph_state.scale,
+        )
+        assert out is not None
+        torch.cuda.synchronize()
+        if num_ffn == 2:
+            assert torch.equal(out.view(torch.int16), eager.view(torch.int16))
+        else:
+            differ = (out.view(torch.int16) != eager.view(torch.int16)).float().mean()
+            assert differ < 0.01, (slot, tokens, level, float(differ))
+        expected, got = eager_state.state_rows(slot), graph_state.state_rows(slot)
+        assert torch.equal(got.view(torch.int32), expected.view(torch.int32))
+    # Every format at the first use of (slot 0, 8), (1, 16), (0, 16), (1, 8).
+    assert graphs.num_graphs == 4 * len(graph_state.combine_formats())

@@ -97,6 +97,9 @@ def combine_padded(
     else:
         partials = summed = torch.where(mask, rows.float(), -0.0)
     if state is not None:
+        # A masked row adds scale * (-0.0) to row 0: -0.0 (no change) only
+        # for scale > 0 (the routed scaling factor).
+        assert scale > 0, f"delta state scale {scale} must be positive"
         rank = torch.arange(num_ffn, device=meta.device).unsqueeze(1)
         state_rows = torch.where(valid, rank * tokens + token, 0)
         state.index_add_(0, state_rows.view(-1), partials, alpha=scale)
