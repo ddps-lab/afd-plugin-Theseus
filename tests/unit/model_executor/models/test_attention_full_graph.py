@@ -30,6 +30,7 @@ from afd_plugin.model_executor.models.attention_full_graph import (  # noqa: E40
 )
 from afd_plugin.model_executor.models.segment_graphs import (  # noqa: E402
     SegmentGraphs,
+    SegmentGraphVerifier,
 )
 
 _REQUIRED_DEFAULTS: dict[str, Any] = {"use_cascade": False, "common_prefix_len": 0}
@@ -164,3 +165,79 @@ def test_verifier_counts_stages_by_padded_rows_and_mismatches() -> None:
     assert (verifier.stages, verifier.replays) == (2, 4)
     assert verifier.stages_by_rows == {8: 2}
     assert (verifier.mismatches, verifier.kv_mismatches) == (2, 1)
+
+
+def test_segment_verifier_compares_the_real_rows() -> None:
+    """A pre/post-attention replay passes when its real rows equal the eager
+    piece's (padding rows are dropped); stages are counted on the first layer
+    checked."""
+    verifier = SegmentGraphVerifier("pre_attention", ("x", "ids"))
+    eager = (torch.ones(8, 2), torch.zeros(8, 1, dtype=torch.int32))
+    padding_differs = (torch.cat([torch.ones(3, 2), torch.full((5, 2), 9.0)]), eager[1])
+    real_row_differs = (
+        eager[0],
+        torch.cat([torch.ones(1, 1), torch.zeros(7, 1)]).int(),
+    )
+    wide = (torch.ones(16, 2), torch.zeros(16, 1, dtype=torch.int32))
+    assert verifier.check(1, 0, 3, 8, eager, padding_differs)
+    assert verifier.check(2, 0, 3, 8, eager, eager)
+    assert verifier.check(1, 1, 9, 16, wide, wide)
+    assert not verifier.check(1, 1, 3, 8, eager, real_row_differs)
+    assert (verifier.stages, verifier.replays, verifier.mismatches) == (3, 4, 1)
+    assert verifier.stages_by_rows == {8: 2, 16: 1}
+
+
+class _Replay:
+    """Stands in for a recorded graph: a replay runs the piece on the static
+    buffers (``wrong``: and changes its first output)."""
+
+    def __init__(
+        self,
+        fn: Any,
+        static_in: list[torch.Tensor],
+        static_out: list[torch.Tensor],
+        wrong: bool,
+    ) -> None:
+        self.fn, self.static_in, self.static_out = fn, static_in, static_out
+        self.wrong = wrong
+
+    def replay(self) -> None:
+        outputs = self.fn(*self.static_in)
+        for i, (buf, y) in enumerate(zip(self.static_out, outputs, strict=True)):
+            buf.copy_(y + 1 if self.wrong and i == 0 else y)
+
+
+@pytest.mark.parametrize("wrong", [False, True])
+def test_replay_is_checked_on_a_copy_of_the_padded_inputs(
+    monkeypatch: pytest.MonkeyPatch, wrong: bool
+) -> None:
+    """The piece changes its residual input in place, as the residual norms
+    do: the eager check runs on the inputs as they were before the replay."""
+    monkeypatch.setattr(segment_graphs, "GRAPH_ROW_STEP", 8)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (1 << 40, 1 << 40))
+    verifier = SegmentGraphVerifier("pre_attention", ("out", "residual"))
+    graphs = SegmentGraphs("test", None, verifier=verifier)  # type: ignore[arg-type]
+
+    def capture(
+        layer_idx: int, slot: int, padded: int, fn: Any, inputs: Any, fills: Any
+    ) -> _Replay:
+        static_in = [torch.zeros((padded, *x.shape[1:])) for x in inputs]
+        static_out = [torch.zeros_like(y) for y in fn(*[b.clone() for b in static_in])]
+        graphs._buffers[(slot, padded)] = (static_in, static_out)
+        graph = graphs._graphs[(layer_idx, slot, padded)] = _Replay(
+            fn, static_in, static_out, wrong
+        )
+        return graph  # type: ignore[return-value]
+
+    monkeypatch.setattr(graphs, "_capture", capture)
+
+    def fn(x: torch.Tensor, residual: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        residual.add_(x)
+        return residual * 2, residual
+
+    x, residual = torch.ones(3, 4), torch.full((3, 4), 2.0)
+    for rows in (3, 2):
+        out, new_residual = graphs.run(1, 0, fn, [x[:rows], residual[:rows]])
+        assert torch.equal(out, torch.full((rows, 4), 6.0 + wrong))
+        assert torch.equal(new_residual, torch.full((rows, 4), 3.0))
+    assert (verifier.replays, verifier.mismatches) == (2, 2 if wrong else 0)

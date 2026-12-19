@@ -45,6 +45,7 @@ from afd_plugin.model_executor.models import get_afd_metadata_from_forward_conte
 from afd_plugin.model_executor.models.attention_full_graph import (
     ATTN_FORCE_SPLITS,
     ATTN_GRAPH_FULL,
+    ATTN_GRAPH_FULL_VERIFY,
     SLOT_INPUT,
     FullAttentionGraphs,
     force_one_split,
@@ -61,6 +62,7 @@ from afd_plugin.model_executor.models.routed_moe import (
 from afd_plugin.model_executor.models.segment_graphs import (
     GRAPH_ROW_STEP,
     SegmentGraphs,
+    SegmentGraphVerifier,
 )
 from afd_plugin.v1.worker.dbo import maybe_apply_dbo_yield
 
@@ -1284,9 +1286,27 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
         (whose overflow scaling the graphed layer leaves out)."""
         capture_stream = torch.cuda.Stream()
         shared_graphs = SegmentGraphs("shared_experts", capture_stream)
+        verify = ATTN_GRAPH_FULL_VERIFY
         layer_graphs = (
-            SegmentGraphs("pre_attention", capture_stream),
-            SegmentGraphs("post_attention", capture_stream),
+            SegmentGraphs(
+                "pre_attention",
+                capture_stream,
+                verifier=SegmentGraphVerifier(
+                    "pre_attention", ("q", "k", "v", "residual")
+                )
+                if verify
+                else None,
+            ),
+            SegmentGraphs(
+                "post_attention",
+                capture_stream,
+                verifier=SegmentGraphVerifier(
+                    "post_attention",
+                    ("hidden_states", "residual", "topk_weights", "topk_ids"),
+                )
+                if verify
+                else None,
+            ),
         )
         full_graphs = (
             FullAttentionGraphs(capture_stream, vllm_config.model_config.max_model_len)
@@ -1329,9 +1349,7 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
             GRAPH_ROW_STEP,
             "on" if full_graphs is not None else "off",
             "on" if ATTN_FORCE_SPLITS else "off",
-            "on"
-            if full_graphs is not None and full_graphs.verifier is not None
-            else "off",
+            "on" if verify else "off",
         )
 
     def _init_delta_dispatch(

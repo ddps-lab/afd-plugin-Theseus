@@ -22,11 +22,16 @@ Graphs are recorded the first time a key shows up, with
 ``capture_begin``/``capture_end`` on a side stream (``torch.cuda.graph`` would
 synchronize the device and empty the caching allocator before every
 capture).
+
+A ``SegmentGraphVerifier`` (AFD_ATTN_GRAPH_FULL_VERIFY on the pre/post-
+attention graphs) checks every replay against the eager piece on the same
+padded inputs.
 """
 
 from __future__ import annotations
 
 import os
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 
@@ -45,6 +50,10 @@ GRAPH_WARMUP_RUNS = 2
 # memory free than this (AFD_ATTN_GRAPH_MIN_FREE_MIB); keys seen after that
 # run eagerly.
 GRAPH_MIN_FREE_BYTES = int(os.environ.get("AFD_ATTN_GRAPH_MIN_FREE_MIB", "1024")) << 20
+# Verification: mismatches logged one by one (then every 100th), and a
+# summary every this many checked replays.
+VERIFY_LOG_MISMATCHES = 10
+VERIFY_LOG_EVERY = 1000
 
 
 class SegmentGraphs:
@@ -55,14 +64,17 @@ class SegmentGraphs:
         name: str,
         capture_stream: torch.cuda.Stream,
         log_captures: bool = False,
+        verifier: SegmentGraphVerifier | None = None,
     ) -> None:
         """``capture_stream``: the side stream the captures run on, one for
         all the instances of a model. cuBLAS keeps a workspace per stream, and
         ``torch.cuda.Stream()`` per capture cycles through a pool of 32
         streams: up to 32 workspaces (768 MiB measured on an RTX 3090).
-        ``log_captures``: log every capture with its host time."""
+        ``log_captures``: log every capture with its host time.
+        ``verifier``: check every replay against the eager piece."""
         self.name = name
         self._log_captures = log_captures
+        self.verifier = verifier
         self._capture_stream = capture_stream
         self._pool: tuple[int, int] | None = None
         self._graphs: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
@@ -115,7 +127,16 @@ class SegmentGraphs:
         if fills and rows < padded:
             for i, value in fills.items():
                 static_in[i][rows:].fill_(value)
+        verifier = self.verifier
+        if verifier is not None:
+            # The inputs the replay reads, before its in-place ops (the
+            # residual norms) change them.
+            padded_in = [buf.clone() for buf in static_in]
         graph.replay()
+        if verifier is not None:
+            verifier.check(
+                layer_idx, slot, rows, padded, tuple(fn(*padded_in)), static_out
+            )
         return tuple(out[:rows] for out in static_out)
 
     def _capture(
@@ -188,3 +209,86 @@ class SegmentGraphs:
                 len(self._graphs),
             )
         return graph
+
+
+class SegmentGraphVerifier:
+    """AFD_ATTN_GRAPH_FULL_VERIFY on one piece's graphs: after each replay the
+    piece also runs eagerly on a copy of the padded inputs the replay read
+    (same shapes as the recording, so the same kernels); the replay's outputs
+    must equal the eager ones bit for bit on the real rows. Mismatches are
+    counted and logged; the server goes on with the replay's outputs."""
+
+    def __init__(self, name: str, outputs: Sequence[str]) -> None:
+        """``outputs``: the names of the piece's outputs, for the log."""
+        self.name = name
+        self.outputs = tuple(outputs)
+        self._lock = threading.Lock()
+        self._first_layer: int | None = None
+        self.replays = 0
+        self.stages = 0
+        self.stages_by_rows: dict[int, int] = {}
+        self.mismatches = 0
+
+    def check(
+        self,
+        layer_idx: int,
+        slot: int,
+        rows: int,
+        padded: int,
+        eager: Sequence[torch.Tensor],
+        replay: Sequence[torch.Tensor],
+    ) -> bool:
+        """Count one replay; True when its first ``rows`` rows equal the
+        eager piece's."""
+        bad = [
+            i
+            for i, (a, b) in enumerate(zip(eager, replay, strict=True))
+            if not torch.equal(a[:rows], b[:rows])
+        ]
+        with self._lock:
+            if self._first_layer is None:
+                self._first_layer = layer_idx
+            self.replays += 1
+            if layer_idx == self._first_layer:
+                self.stages += 1
+                self.stages_by_rows[padded] = self.stages_by_rows.get(padded, 0) + 1
+            if bad:
+                self.mismatches += 1
+            n_bad = self.mismatches
+            summary = self.replays % VERIFY_LOG_EVERY == 0 or self.replays == 1
+            if summary:
+                stats = self._summary()
+        if bad and (n_bad <= VERIFY_LOG_MISMATCHES or n_bad % 100 == 0):
+            logger.warning(
+                "AFD attention graphs verify %s: mismatch %d at layer %d, slot "
+                "%d, %d rows (padded %d): %s",
+                self.name,
+                n_bad,
+                layer_idx,
+                slot,
+                rows,
+                padded,
+                ", ".join(
+                    f"{self.outputs[i]} {max_diff(eager[i][:rows], replay[i][:rows])}"
+                    for i in bad
+                ),
+            )
+        if summary:
+            logger.info("AFD attention graphs verify %s: %s", self.name, stats)
+        return not bad
+
+    def _summary(self) -> str:
+        rows = " ".join(f"{r}:{n}" for r, n in sorted(self.stages_by_rows.items()))
+        return (
+            f"{self.stages} stages ({self.replays} layer replays), stages by "
+            f"padded rows {rows}, mismatches {self.mismatches}"
+        )
+
+
+def max_diff(a: torch.Tensor, b: torch.Tensor) -> str:
+    """How two tensors that are not equal differ, for a log line."""
+    if a.shape != b.shape:
+        return f"shape {tuple(a.shape)} vs {tuple(b.shape)}"
+    if not a.is_floating_point():
+        return f"{int((a != b).sum())} of {a.numel()} differ"
+    return f"max |diff| {float((a.float() - b.float()).abs().max()):.3e}"

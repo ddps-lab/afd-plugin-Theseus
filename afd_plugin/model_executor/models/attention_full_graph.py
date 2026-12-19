@@ -19,8 +19,10 @@ FlashAttention 2 picks its KV split count from the batch when called eagerly
 runs one split. AFD_ATTN_FORCE_SPLITS=1 makes the eager attention run one
 split too, so that both paths compute the same.
 
-AFD_ATTN_GRAPH_FULL_VERIFY=1 (a test switch, with AFD_ATTN_GRAPH_FULL) checks
-every replay against the eager path on the same inputs.
+AFD_ATTN_GRAPH_FULL_VERIFY=1 (a test switch) checks every replay against the
+eager path on the same inputs: with AFD_ATTN_GRAPH_FULL every full-graph replay
+(``FullGraphVerifier``), and with or without it every pre/post-attention graph
+replay (``segment_graphs.SegmentGraphVerifier``).
 """
 
 from __future__ import annotations
@@ -36,7 +38,10 @@ from vllm.logger import init_logger
 
 from afd_plugin.model_executor.models.segment_graphs import (
     GRAPH_ROW_STEP,
+    VERIFY_LOG_EVERY,
+    VERIFY_LOG_MISMATCHES,
     SegmentGraphs,
+    max_diff,
 )
 
 logger = init_logger(f"vllm.{__name__}")
@@ -44,10 +49,6 @@ logger = init_logger(f"vllm.{__name__}")
 ATTN_GRAPH_FULL = os.environ.get("AFD_ATTN_GRAPH_FULL", "0") == "1"
 ATTN_FORCE_SPLITS = os.environ.get("AFD_ATTN_FORCE_SPLITS", "0") == "1"
 ATTN_GRAPH_FULL_VERIFY = os.environ.get("AFD_ATTN_GRAPH_FULL_VERIFY", "0") == "1"
-# Verification: mismatches logged one by one (then every 100th), and a
-# summary every this many checked replays.
-VERIFY_LOG_MISMATCHES = 10
-VERIFY_LOG_EVERY = 1000
 VERIFY_OUTPUTS = ("hidden_states", "residual", "topk_weights", "topk_ids")
 # KV splits of the graphed FlashAttention call.
 GRAPH_SPLITS = 1
@@ -298,7 +299,7 @@ class FullGraphVerifier:
                 stats = self._summary()
         if (bad or kv_bad) and (n_bad <= VERIFY_LOG_MISMATCHES or n_bad % 100 == 0):
             diffs = ", ".join(
-                f"{VERIFY_OUTPUTS[i]} {_max_diff(eager[i], replay[i])}" for i in bad
+                f"{VERIFY_OUTPUTS[i]} {max_diff(eager[i], replay[i])}" for i in bad
             )
             logger.warning(
                 "AFD attention graphs verify: mismatch %d at layer %d, slot %d, "
@@ -309,7 +310,7 @@ class FullGraphVerifier:
                 rows,
                 padded,
                 diffs or "outputs equal",
-                _max_diff(eager_kv, replay_kv) if kv_bad else "equal",
+                max_diff(eager_kv, replay_kv) if kv_bad else "equal",
             )
         if summary:
             logger.info("AFD attention graphs verify: %s", stats)
@@ -322,14 +323,6 @@ class FullGraphVerifier:
             f"padded rows {rows}, mismatches {self.mismatches} "
             f"(KV entries {self.kv_mismatches})"
         )
-
-
-def _max_diff(a: torch.Tensor, b: torch.Tensor) -> str:
-    if a.shape != b.shape:
-        return f"shape {tuple(a.shape)} vs {tuple(b.shape)}"
-    if not a.is_floating_point():
-        return f"{int((a != b).sum())} of {a.numel()} differ"
-    return f"max |diff| {float((a.float() - b.float()).abs().max()):.3e}"
 
 
 def _supported(attn_layer: Any) -> bool:
