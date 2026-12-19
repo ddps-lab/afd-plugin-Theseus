@@ -1319,6 +1319,32 @@ class AttentionDeltaState:
             return 0
         return combine.row_bytes_at(layer_pos, self.layers.count, self.hidden)
 
+    def combine_format(
+        self, layer_pos: int, level: int = 0
+    ) -> tuple[int, int | None, bool]:
+        """(row bytes, row format code, ``hardware_e4m3``) of the partial sums
+        returned at MoE layer position ``layer_pos`` with ``level``; (0, None,
+        False) when they come back plain."""
+        combine = self.levels[level].combine
+        if not combine.enabled:
+            return 0, None, False
+        code = combine.code_at(layer_pos, self.layers.count)
+        return row_bytes(code, self.hidden), code, combine.hardware_e4m3
+
+    def combine_formats(self) -> list[tuple[int, int | None, bool]]:
+        """Every ``combine_format`` of the levels and MoE layer positions."""
+        formats = {
+            self.combine_format(pos, level)
+            for level in range(len(self.levels))
+            for pos in range(self.layers.count)
+        }
+        return sorted(formats, key=lambda f: (f[0], -1 if f[1] is None else f[1], f[2]))
+
+    def state_rows(self, stage: int) -> torch.Tensor | None:
+        """The states ``after_combine`` adds the stage's partial sums to (None
+        without states)."""
+        return self._state.get(stage) if self.cfg.stateful else None
+
     def decode_combine(
         self,
         stage: int,

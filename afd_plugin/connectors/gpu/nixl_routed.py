@@ -197,6 +197,10 @@ from afd_plugin import hostlog
 from afd_plugin.config import AFDConfig
 from afd_plugin.connectors.base import ConnectorExtraInfo
 from afd_plugin.connectors.gpu import link_pacer
+from afd_plugin.connectors.gpu.combine_graph import (
+    ATTN_GRAPH_GATHER,
+    CombineGraphs,
+)
 from afd_plugin.connectors.gpu.format_switch import FormatSwitch, switch_positions
 from afd_plugin.connectors.gpu.routed import (
     _IDS_DTYPE,
@@ -1117,7 +1121,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             "NIXL routed AFD connector ready: role=%s world_rank=%d peers=%s "
             "region_rows=%d slots=%d backend=%s progress_thread=%s "
             "serial_writes=%s eager_notif=%s send_thread=%s host_gather=%s "
-            "pack_direct=%s wait_at_pack=%s",
+            "pack_direct=%s wait_at_pack=%s graph_gather=%s",
             self.afd_config.role,
             self.world_rank,
             list(self._peer_agents),
@@ -1131,6 +1135,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             _HOST_GATHER,
             _PACK_DIRECT,
             _WAIT_AT_PACK,
+            ATTN_GRAPH_GATHER,
         )
         if _DEBUG:
             # kill -USR1 <pid>: every thread's stack, the process keeps running.
@@ -2175,6 +2180,12 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             _kv_inbound_gap(sum(counts) * row_bytes)
             if sub is not None:
                 sub[1] = time.monotonic_ns()
+            if ATTN_GRAPH_GATHER:
+                graphed = self._combine_graphed(
+                    stage, plan, counts, ref_tensor, delta_pending, sub
+                )
+                if graphed is not None:
+                    return graphed
             data = torch.empty(
                 sum(counts) * row_bytes, dtype=torch.uint8, device=self.device
             )
@@ -2204,6 +2215,12 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             _kv_inbound_gap(sum(counts) * row_bytes)
             if sub is not None:
                 sub[1] = time.monotonic_ns()
+            if ATTN_GRAPH_GATHER:
+                graphed = self._combine_graphed(
+                    stage, plan, counts, ref_tensor, delta_pending, sub
+                )
+                if graphed is not None:
+                    return graphed
             back = torch.empty(
                 (sum(counts), self._results.shape[1]),
                 dtype=self._results.dtype,
@@ -2234,6 +2251,58 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self.engine.combine_accumulate(plan, back, output)
         if sub is not None:
             sub[3] = time.monotonic_ns()
+        return output
+
+    def _combine_graphed(
+        self,
+        stage: int,
+        plan: P2pAll2AllPlan,
+        counts: list[int],
+        ref_tensor: torch.Tensor,
+        delta_pending: tuple[Any, Any, int] | None,
+        sub: list[int] | None,
+    ) -> torch.Tensor | None:
+        """AFD_ATTN_GRAPH_GATHER: the rest of ``recv_ffn_output`` (gather,
+        decode, delta states, sum) as one CUDA graph replay; None: do it
+        eagerly (CPU tensors, no tokens, no more captures)."""
+        if self.device.type != "cuda" or not plan.num_tokens:
+            return None
+        assert self._results is not None
+        graphs = self.__dict__.get("_combine_graphs")
+        if graphs is None:
+            graphs = self._combine_graphs = CombineGraphs(
+                self.num_slots,
+                self.ffn_size,
+                self.max_tokens,
+                self._results,
+                self.device,
+            )
+        fmt: tuple[int, int | None, bool] = (0, None, False)
+        formats: list[tuple[int, int | None, bool]] = [fmt]
+        state = None
+        scale = 1.0
+        if delta_pending is not None:
+            delta_state, packed, _ = delta_pending
+            fmt = delta_state.combine_format(packed.layer_pos, packed.level)
+            formats = delta_state.combine_formats()
+            state = delta_state.state_rows(packed.stage)
+            scale = delta_state.scale
+        if plan.perm.is_cuda:
+            # Allocated on the communication stream, copied on this one.
+            plan.perm.record_stream(torch.cuda.current_stream(self.device))
+        output = graphs.run(
+            stage,
+            counts,
+            plan.num_tokens,
+            plan.perm,
+            ref_tensor.dtype,
+            fmt,
+            formats,
+            state,
+            scale,
+        )
+        if output is not None and sub is not None:
+            sub[2] = sub[3] = time.monotonic_ns()
         return output
 
     # ------------------------------------------------------- ffn data path
