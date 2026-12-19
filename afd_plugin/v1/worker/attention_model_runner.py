@@ -32,6 +32,7 @@ from vllm.v1.worker.ubatch_utils import (
     is_last_ubatch_empty,
 )
 
+from afd_plugin import hostlog
 from afd_plugin.compat.profiler import (
     create_afd_gpu_profiler,
     step_afd_gpu_profiler,
@@ -357,6 +358,10 @@ class AFDAttentionModelRunner(AFDMetadataProviderMixin, GPUModelRunner):
         scheduler_output: SchedulerOutput,
         intermediate_tensors: IntermediateTensors | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
+        if hostlog.HOSTLOG_PATH:
+            hostlog.step_begin(
+                getattr(scheduler_output, "total_num_scheduled_tokens", -1)
+            )
         step_afd_gpu_profiler(self.prof)
         previous_is_graph_replaying = getattr(self, "_afd_is_graph_replaying", False)
         self._afd_is_graph_replaying = False
@@ -364,6 +369,22 @@ class AFDAttentionModelRunner(AFDMetadataProviderMixin, GPUModelRunner):
             return super().execute_model(scheduler_output, intermediate_tensors)
         finally:
             self._afd_is_graph_replaying = previous_is_graph_replaying
+            if hostlog.HOSTLOG_PATH:
+                hostlog.note(hostlog.STEP_END)
+
+    if hostlog.HOSTLOG_PATH:
+        # AFD_HOSTLOG: the step boundary times (not defined otherwise, so the
+        # calls go straight to GPUModelRunner's).
+
+        def _prepare_inputs(self, *args: Any, **kwargs: Any) -> Any:
+            out = super()._prepare_inputs(*args, **kwargs)
+            hostlog.note(hostlog.INPUTS_READY)
+            return out
+
+        def sample_tokens(self, *args: Any, **kwargs: Any) -> Any:
+            out = super().sample_tokens(*args, **kwargs)
+            hostlog.note(hostlog.SAMPLED)
+            return out
 
     def _dummy_run(
         self,

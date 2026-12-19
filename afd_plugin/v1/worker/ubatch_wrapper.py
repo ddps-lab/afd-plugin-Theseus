@@ -22,6 +22,7 @@ from vllm.model_executor.offloader.base import get_offloader
 from vllm.v1.worker.gpu_ubatch_wrapper import UbatchMetadata, UBatchWrapper
 from vllm.v1.worker.ubatching import make_ubatch_contexts
 
+from afd_plugin import hostlog
 from afd_plugin.config import is_afd_active
 from afd_plugin.connectors import AFDForwardContextMetadata
 from afd_plugin.v1.worker.attention_metadata import build_ubatch_dp_metadata_list
@@ -67,6 +68,14 @@ class AFDUBatchWrapper(UBatchWrapper):
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.26.0, vllm/v1/worker/gpu_ubatch_wrapper.py
     # Commit: 568afb3a13806beb53bb2e6bd518269357b237c0
+    if hostlog.HOSTLOG_PATH:
+        # AFD_HOSTLOG: when the micro-batch threads are started (not defined
+        # otherwise).
+
+        def _run_ubatches(self, ubatch_metadata, model) -> torch.Tensor:
+            hostlog.note(hostlog.UBATCH_START, len(ubatch_metadata))
+            return super()._run_ubatches(ubatch_metadata, model)
+
     def __call__(self, *args, **kwargs):
         forward_context = get_forward_context()
         ubatch_slices = forward_context.ubatch_slices

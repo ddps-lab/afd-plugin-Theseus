@@ -193,6 +193,7 @@ from vllm.v1.worker.ubatching import (
     dbo_yield,
 )
 
+from afd_plugin import hostlog
 from afd_plugin.config import AFDConfig
 from afd_plugin.connectors.base import ConnectorExtraInfo
 from afd_plugin.connectors.gpu import link_pacer
@@ -745,17 +746,26 @@ class _SendThread:
         connector = self.connector
         if connector.device.type == "cuda":
             torch.cuda.set_device(connector.device)
+        log = bool(hostlog.HOSTLOG_PATH)
         while True:
             slot, event, post = self.jobs.get()
+            if log:
+                hostlog.note(hostlog.SEND_TAKEN, slot)
             try:
                 if event is not None:
                     with _profile_range(f"afd_nixl.send_wait[{slot}]"):
                         event.synchronize()
+                if log:
+                    hostlog.note(hostlog.SEND_GPU_DONE, slot)
                 with (
                     _profile_range(f"afd_nixl.send_post[{slot}]"),
                     connector._lock,
                 ):
+                    if log:
+                        hostlog.note(hostlog.SEND_LOCKED, slot)
                     post()
+                if log:
+                    hostlog.note(hostlog.SEND_POSTED, slot)
             except BaseException as e:  # noqa: BLE001 - re-raised by the waits
                 connector._send_error = e
             finally:
@@ -1763,6 +1773,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         # WRITEs of the other stages keep completing), copies its own per-FFN
         # counts and never hands the CPU away before the rows are on the
         # wire. The FFN ranks learn the counts from the notifications.
+        if hostlog.HOSTLOG_PATH and hostlog.first_plan_pending:
+            hostlog.first_plan(stage, int(context.metadata.layer_idx))
         pending = self._begin_plan(tensors[1], stage, context.metadata.layer_idx)
         planned = torch.cuda.Event()
         planned.record(stream)
@@ -1928,6 +1940,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         engine = self.engine
         dbo_switch_to_comm_sync()
         stream = torch.cuda.current_stream(self.device)
+        if hostlog.HOSTLOG_PATH and hostlog.first_plan_pending:
+            hostlog.first_plan(stage, int(layer_idx))
         pending = self._begin_plan(ids, stage, int(layer_idx))
         # [theseus p2p_nixl adaptive] The level of this dispatch (the rows
         # are not counted yet: at most a row per token and FFN rank visited).

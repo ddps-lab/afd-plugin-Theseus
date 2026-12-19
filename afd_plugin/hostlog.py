@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""AFD_HOSTLOG=<path prefix> (a measurement; unset: nothing changes): host
+times of the Attention step boundary and of the NIXL send thread.
+
+Every event is a record ``"<6q"``: kind, native thread id, wall-clock ns
+(the clock of AFD_NIXL_WAITLOG and VLLM_UBATCH_TURNLOG), the thread's CPU
+ns, a, b; appended to ``<prefix>.<pid>.bin``, kept in memory and written
+4096 records at a time (and at exit).
+
+Attention step boundary (``AFDAttentionModelRunner``, ``AFDUBatchWrapper``,
+the routed NIXL connector):
+  1  execute_model begins (the scheduler output is in; a = scheduled tokens)
+  2  _prepare_inputs returned (the step's inputs are prepared)
+  3  _run_ubatches begins (the micro-batch threads are about to start)
+  4  the step's first dispatch plan begins (a = stage, b = MoE layer)
+  5  sample_tokens returned (sampling done)
+  6  execute_model returns
+NIXL send thread (``_SendThread``, Attention and FFN; a = slot):
+  10 a job is taken off the queue (the thread woke up)
+  11 the job's CUDA event has completed (the GPU work it follows is done)
+  12 the connector lock is held
+  13 the job's post returned
+"""
+
+from __future__ import annotations
+
+import atexit
+import os
+import struct
+import threading
+import time
+
+HOSTLOG_PATH = os.environ.get("AFD_HOSTLOG", "")
+_RECORD = struct.Struct("<6q")
+_FLUSH_RECORDS = 4096
+
+STEP_BEGIN = 1
+INPUTS_READY = 2
+UBATCH_START = 3
+FIRST_PLAN = 4
+SAMPLED = 5
+STEP_END = 6
+SEND_TAKEN = 10
+SEND_GPU_DONE = 11
+SEND_LOCKED = 12
+SEND_POSTED = 13
+
+_buf: list[bytes] = []
+_lock = threading.Lock()
+_fd: int | None = None
+# Set at a step's begin, cleared by its first dispatch plan.
+first_plan_pending = False
+
+
+def flush() -> None:
+    global _fd
+    with _lock:
+        # Records appended by other threads meanwhile stay for the next one.
+        n = len(_buf)
+        if not n:
+            return
+        data = b"".join(_buf[:n])
+        del _buf[:n]
+        if _fd is None:
+            _fd = os.open(
+                f"{HOSTLOG_PATH}.{os.getpid()}.bin",
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                0o644,
+            )
+        os.write(_fd, data)
+
+
+def note(kind: int, a: int = 0, b: int = 0) -> None:
+    """Append one record (call only with AFD_HOSTLOG set)."""
+    _buf.append(
+        _RECORD.pack(
+            kind,
+            threading.get_native_id(),
+            time.time_ns(),
+            time.thread_time_ns(),
+            a,
+            b,
+        )
+    )
+    if len(_buf) >= _FLUSH_RECORDS:
+        flush()
+
+
+def step_begin(tokens: int) -> None:
+    global first_plan_pending
+    first_plan_pending = True
+    note(STEP_BEGIN, tokens)
+
+
+def first_plan(stage: int, layer: int) -> None:
+    global first_plan_pending
+    first_plan_pending = False
+    note(FIRST_PLAN, stage, layer)
+
+
+if HOSTLOG_PATH:
+    atexit.register(flush)
