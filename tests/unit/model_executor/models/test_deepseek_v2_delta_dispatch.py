@@ -983,7 +983,8 @@ def _host_connector(nixl_routed, *, role_rank: int, max_tokens: int):
         None,
     )
     conn._peer_agents, conn._peer_regions = {}, {}
-    conn._delta_level = {}
+    conn._delta_level, conn._agreed = {}, {}
+    conn._switch_settings = None
     conn.combine = adapter.CombineConfig()
     return conn
 
@@ -1079,11 +1080,14 @@ def test_nixl_dispatch_notification_carries_the_byte_count():
     conn._peer_agents = {1: "attn-0", 2: "attn-1"}
     # Delta dispatch: row count and byte count of the stage's rows.
     conn.agent.inbox = {"attn-0": [b"d7:3:5248"], "attn-1": [b"c7:1", b"d7:0:0"]}
-    assert conn._wait_counts(b"d7:", [1, 2]) == {1: (3, 5248, None), 2: (0, 0, None)}
+    assert conn._wait_counts(b"d7:", [1, 2]) == {
+        1: (3, 5248, None, None),
+        2: (0, 0, None, None),
+    }
     conn.agent.inbox = {"attn-0": [b"d8:5"], "attn-1": [b"d8:2"]}
     assert conn._wait_counts(b"d8:", [1, 2]) == {
-        1: (5, None, None),
-        2: (2, None, None),
+        1: (5, None, None, None),
+        2: (2, None, None, None),
     }
 
 
@@ -1167,6 +1171,9 @@ def test_nixl_combine_bytes_reach_every_attention_rank(
     )
 
     class _Event:
+        def __init__(self, enable_timing=False):
+            pass
+
         def record(self, stream=None):
             pass
 
