@@ -733,7 +733,7 @@ class _SendThread:
     def __init__(self, connector: NixlRoutedAFDConnector) -> None:
         self.connector = connector
         self.jobs: queue.SimpleQueue[
-            tuple[int, torch.cuda.Event | None, Callable[[], None]]
+            tuple[int, torch.cuda.Event | None, Callable[[], None], int]
         ] = queue.SimpleQueue()
         self.thread = threading.Thread(
             target=self._run,
@@ -748,24 +748,24 @@ class _SendThread:
             torch.cuda.set_device(connector.device)
         log = bool(hostlog.HOSTLOG_PATH)
         while True:
-            slot, event, post = self.jobs.get()
+            slot, event, post, seq = self.jobs.get()
             if log:
-                hostlog.note(hostlog.SEND_TAKEN, slot)
+                hostlog.note(hostlog.SEND_TAKEN, slot, seq)
             try:
                 if event is not None:
                     with _profile_range(f"afd_nixl.send_wait[{slot}]"):
                         event.synchronize()
                 if log:
-                    hostlog.note(hostlog.SEND_GPU_DONE, slot)
+                    hostlog.note(hostlog.SEND_GPU_DONE, slot, seq)
                 with (
                     _profile_range(f"afd_nixl.send_post[{slot}]"),
                     connector._lock,
                 ):
                     if log:
-                        hostlog.note(hostlog.SEND_LOCKED, slot)
+                        hostlog.note(hostlog.SEND_LOCKED, slot, seq)
                     post()
                 if log:
-                    hostlog.note(hostlog.SEND_POSTED, slot)
+                    hostlog.note(hostlog.SEND_POSTED, slot, seq)
             except BaseException as e:  # noqa: BLE001 - re-raised by the waits
                 connector._send_error = e
             finally:
@@ -1442,9 +1442,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
 
         self._wait_until(done, "WRITE")
 
-    def _hand_over(self, slot: int, post: Callable[[], None]) -> None:
+    def _hand_over(self, slot: int, post: Callable[[], None], seq: int = -1) -> None:
         """``AFD_NIXL_SEND_THREAD``: have the send thread run ``post`` once the
-        work queued so far on the current stream has run."""
+        work queued so far on the current stream has run (``seq``: the plan
+        seq, for AFD_HOSTLOG)."""
         event = None
         if self.device.type == "cuda":
             event = torch.cuda.Event(blocking=True)
@@ -1453,7 +1454,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             self._sender = _SendThread(self)
         with self._lock:
             self._sending[slot] = self._sending.get(slot, 0) + 1
-        self._sender.jobs.put((slot, event, post))
+        self._sender.jobs.put((slot, event, post, seq))
 
     def _collect_notifs(self) -> None:
         """Move the notifications NIXL has received into ``_notifs``. With the
@@ -1711,13 +1712,17 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             stage_open.sub[mark] = time.monotonic_ns()
 
     def _post_packed(
-        self, stage: int, stream: torch.cuda.Stream, post: Callable[[], None]
+        self,
+        stage: int,
+        stream: torch.cuda.Stream,
+        post: Callable[[], None],
+        seq: int = -1,
     ) -> None:
         """Run ``post`` (the stage's WRITEs) once the packing queued on
         ``stream`` has landed in the pinned send buffers: on the send thread
         (``AFD_NIXL_SEND_THREAD``), else here after polling for it."""
         if _SEND_THREAD:
-            self._hand_over(stage, post)
+            self._hand_over(stage, post, seq)
             return
         packed_done = torch.cuda.Event()
         packed_done.record(stream)
@@ -1855,7 +1860,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 self._stage_dispatched(
                     stage, int(context.metadata.layer_idx), plan, 0, stream
                 )
-            self._post_packed(stage, stream, post)
+            self._post_packed(stage, stream, post, plan.seq)
         # Back to the compute stream: the shared experts run while the rows
         # are on the wire.
         dbo_switch_to_compute()
@@ -2069,7 +2074,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
 
             if self.__dict__.get("_stagelog") is not None:
                 self._stage_dispatched(stage, int(layer_idx), plan, level, stream)
-            self._post_packed(stage, stream, post)
+            self._post_packed(stage, stream, post, plan.seq)
         dbo_switch_to_compute()
         self._nixl_pending[stage] = plan
         self._delta_pending[stage] = (state, packed, n)
@@ -2112,11 +2117,15 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             returned: dict[int, bytes] | None = (
                 {} if switch is not None and switch.wants_combine else None
             )
+            if hostlog.HOSTLOG_PATH:
+                hostlog.note(hostlog.COMBINE_WAIT, stage, plan.seq)
             self._wait_notifs(
                 {ffn: notif for ffn in range(self.ffn_size) if plan.send_counts[ffn]},
                 kv_gap=True,
                 values=returned,
             )
+            if hostlog.HOSTLOG_PATH:
+                hostlog.note(hostlog.COMBINE_WAITED, stage, plan.seq)
             if returned and switch is not None:
                 agreed = []
                 for value in returned.values():
@@ -2255,11 +2264,15 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         # stage), so this stage's notifications carry this number.
         seq = self.engine.next_plan_seq()
         self._dbg_plan = seq
+        if hostlog.HOSTLOG_PATH:
+            hostlog.note(hostlog.DISPATCH_WAIT, stage, seq)
         with _profile_range(f"afd_nixl.dispatch_wait[{stage}]"):
             counts = self._wait_counts(
                 f"d{seq}:".encode(),
                 [self.ffn_size + attn for attn in range(self.attn_size)],
             )
+        if hostlog.HOSTLOG_PATH:
+            hostlog.note(hostlog.DISPATCH_WAITED, stage, seq)
         stagelog = self.__dict__.get("_stagelog")
         if stagelog is not None:
             # AFD_NIXL_STAGELOG: the FFN stage starts on the host.
@@ -2544,7 +2557,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         )
         if _SEND_THREAD:
             # The current stream is the one ``ready`` was recorded on.
-            self._hand_over(slot, lambda: self._post_combine(pending))
+            self._hand_over(slot, lambda: self._post_combine(pending), plan.seq)
         else:
             self._pending_combines.append(pending)
         self._dbg(

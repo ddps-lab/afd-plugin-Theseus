@@ -16,11 +16,17 @@ the routed NIXL connector):
   4  the step's first dispatch plan begins (a = stage, b = MoE layer)
   5  sample_tokens returned (sampling done)
   6  execute_model returns
-NIXL send thread (``_SendThread``, Attention and FFN; a = slot):
+NIXL send thread (``_SendThread``, Attention and FFN; a = slot, b = the
+plan seq of the stage's dispatch or combine, -1 for other jobs):
   10 a job is taken off the queue (the thread woke up)
   11 the job's CUDA event has completed (the GPU work it follows is done)
   12 the connector lock is held
   13 the job's post returned
+The routed NIXL connector's waits for the peers (a = stage, b = plan seq):
+  20 / 21 Attention: the wait for a stage's partial sums begins / ends
+  22 / 23 FFN: the wait for a stage's rows (their counts) begins / ends
+A stage's dispatch and combine on the two sides share the plan seq, so the
+host times of one round trip can be matched across the processes.
 """
 
 from __future__ import annotations
@@ -45,6 +51,10 @@ SEND_TAKEN = 10
 SEND_GPU_DONE = 11
 SEND_LOCKED = 12
 SEND_POSTED = 13
+COMBINE_WAIT = 20
+COMBINE_WAITED = 21
+DISPATCH_WAIT = 22
+DISPATCH_WAITED = 23
 
 _buf: list[bytes] = []
 _lock = threading.Lock()

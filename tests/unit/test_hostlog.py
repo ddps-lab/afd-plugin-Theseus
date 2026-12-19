@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """AFD_HOSTLOG: unset, the runner and the micro-batch wrapper define no extra
 methods and nothing is written; set, the step boundary and the send thread
-records come in order and in the documented format."""
+records come in order and in the documented format, the send jobs carry their
+plan seq, and the waits for the peers are bracketed by their records."""
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +19,7 @@ pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
 
+@pytest.mark.skipif(bool(os.environ.get("AFD_HOSTLOG")), reason="AFD_HOSTLOG set")
 def test_off_adds_nothing(tmp_path):
     from afd_plugin import hostlog
 
@@ -76,7 +79,7 @@ _ON = textwrap.dedent(
     conn._lock = threading.RLock()
     conn._sender, conn._sending, conn._send_error = None, {}, None
     posted = threading.Event()
-    conn._hand_over(2, posted.set)
+    conn._hand_over(2, posted.set, 9)
     assert posted.wait(10)
     for _ in range(1000):
         if not conn._sending:
@@ -118,10 +121,104 @@ def test_on_records_in_order(tmp_path):
     step = [r for r in records if r[0] in (1, 3, 4)]
     assert step[0][4] == 7 and step[1][4] == 2 and step[2][4:] == (0, 3)
     send = [r for r in records if r[0] >= 10 and r[0] != 99]
-    assert {r[4] for r in send} == {2}
+    assert {(r[4], r[5]) for r in send} == {(2, 9)}
     assert len({r[1] for r in send}) == 1 and send[0][1] != records[0][1]
     times = [r[2] for r in records]
     assert times == sorted(times)
     assert sum(r[0] == 99 for r in records) == 20000
     cost = [line for line in out.stdout.splitlines() if line.startswith("ns_")]
     print(cost[0])
+
+
+@pytest.fixture
+def hostlog_on(monkeypatch, tmp_path):
+    pytest.importorskip("nixl")
+    from afd_plugin import hostlog
+
+    monkeypatch.setattr(hostlog, "HOSTLOG_PATH", str(tmp_path / "h"))
+    monkeypatch.setattr(hostlog, "_buf", [])
+    monkeypatch.setattr(hostlog, "_fd", None)
+    return hostlog
+
+
+def _kinds(hostlog) -> list[tuple[int, int, int]]:
+    """(kind, a, b) of the records in memory."""
+    import struct
+
+    return [
+        (r[0], r[4], r[5]) for r in (struct.unpack("<6q", rec) for rec in hostlog._buf)
+    ]
+
+
+@pytest.mark.parametrize("mode", ["plain", "delta", "direct"])
+def test_dispatch_send_job_carries_its_plan_seq(monkeypatch, hostlog_on, mode):
+    from tests.unit.connectors.test_nixl_routed_wait_at_pack import (
+        _connector,
+        _two_layers,
+    )
+
+    conn = _connector(
+        monkeypatch, polls=1, wait_at_pack=False, send_thread=True, mode=mode
+    )
+    _two_layers(conn, mode)
+    send = [k for k in _kinds(hostlog_on) if 10 <= k[0] <= 13]
+    assert send == [(kind, 0, seq) for seq in (1, 2) for kind in (10, 11, 12, 13)]
+
+
+def test_combine_wait_records_bracket_the_wait(monkeypatch, hostlog_on):
+    import torch
+
+    from afd_plugin.connectors.gpu import nixl_routed
+    from tests.unit.connectors.test_nixl_routed_wait_at_pack import (
+        FFN,
+        HIDDEN,
+        MAX_TOKENS,
+        SLOTS,
+        TOKENS,
+        _connector,
+    )
+
+    conn = _connector(
+        monkeypatch, polls=1, wait_at_pack=False, send_thread=False, mode="plain"
+    )
+    conn._results = torch.zeros(SLOTS * FFN * MAX_TOKENS, HIDDEN)
+    conn._nixl_pending[1] = SimpleNamespace(
+        num_tokens=TOKENS,
+        seq=7,
+        send_counts=[TOKENS] * FFN,
+        perm=torch.arange(TOKENS).repeat(FFN),
+    )
+    monkeypatch.setattr(conn, "_finish_writes", lambda slot=None: None)
+    monkeypatch.setattr(nixl_routed, "dbo_yield", lambda: None)
+    monkeypatch.setattr(nixl_routed, "_kv_inbound_gap", lambda nbytes: None)
+    conn.engine.combine_accumulate = lambda plan, back, out: out
+    seen = []
+    monkeypatch.setattr(
+        conn, "_wait_notifs", lambda *a, **k: seen.append(_kinds(hostlog_on))
+    )
+    conn.recv_ffn_output(torch.zeros(TOKENS, HIDDEN), ubatch_idx=1)
+    assert seen == [[(20, 1, 7)]]
+    assert _kinds(hostlog_on) == [(20, 1, 7), (21, 1, 7)]
+
+
+def test_dispatch_wait_records_bracket_the_wait(monkeypatch, hostlog_on):
+    from afd_plugin.connectors.gpu.nixl_routed import NixlPrefetch
+    from tests.unit.connectors.test_nixl_routed_wait_at_pack import FFN, _connector
+
+    conn = _connector(
+        monkeypatch, polls=1, wait_at_pack=False, send_thread=False, mode="plain"
+    )
+    conn.engine.next_plan_seq = lambda: 11
+    conn.delta_dispatch.mode = "off"
+    seen = []
+
+    def wait_counts(*args, **kwargs):
+        seen.append(_kinds(hostlog_on))
+        # Byte counts with delta dispatch off: the stage stops right after.
+        return {FFN: (3, 100)}
+
+    monkeypatch.setattr(conn, "_wait_counts", wait_counts)
+    with pytest.raises(RuntimeError, match="dispatch byte counts"):
+        conn._complete_prefetch(NixlPrefetch(stage=1, stream=None))
+    assert seen == [[(22, 1, 11)]]
+    assert _kinds(hostlog_on) == [(22, 1, 11), (23, 1, 11)]
