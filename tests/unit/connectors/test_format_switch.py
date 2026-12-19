@@ -207,6 +207,26 @@ def test_two_slo_rank_without_rows_keeps_up(monkeypatch):
     assert mixed == []
 
 
+def test_two_slo_rowless_stage_is_logged_and_counted(monkeypatch):
+    """The model sends a row per token, so the gap above should not open; a
+    stage without rows is logged (the first ten) and counted, so a run that
+    hit it shows it."""
+    from afd_plugin.connectors.gpu import nixl_routed
+
+    lines: list[str] = []
+    monkeypatch.setattr(
+        nixl_routed.logger, "warning", lambda msg, *args: lines.append(msg % args)
+    )
+    conn = NixlRoutedAFDConnector.__new__(NixlRoutedAFDConnector)
+    conn.role_rank = 1
+    for seq in range(12):
+        conn._note_rowless_stage(seq)
+    assert conn.rowless_stages == 12
+    assert len(lines) == 10
+    assert lines[0] == "AFD two_slo: stage with no rows on rank 1 (seq 0)"
+    assert lines[-1].endswith("(seq 9); later ones are only counted")
+
+
 # Rank 1 has one real step that wants nvfp4 (step 1), then only dummy steps
 # (an idle data-parallel rank): its pacer's decision stays that of step 1.
 _IDLE = dict(

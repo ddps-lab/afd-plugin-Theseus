@@ -221,6 +221,8 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 logger = init_logger(f"vllm.{__name__}")
+# [theseus plan22] two_slo: stages without rows logged per rank.
+_ROWLESS_LOGGED = 10
 
 # Same as the NCCL groups of the routed connector: a stalled peer surfaces
 # as an error instead of a hang.
@@ -773,6 +775,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
     # (class defaults so connectors built without __init__ in tests have them).
     _dbg_plan = -1
     _dbg_exchanges = 0
+    # [theseus plan22] two_slo: stages this rank sent without rows.
+    rowless_stages = 0
 
     @classmethod
     def parse_extra_config(
@@ -1121,6 +1125,12 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         stagelog = self.__dict__.get("_stagelog")
         if stagelog is not None:
             stagelog.drain(wait=True)
+        if self.rowless_stages:
+            logger.warning(
+                "AFD two_slo: %d stages with no rows on rank %d",
+                self.rowless_stages,
+                self.role_rank,
+            )
         super().close()
 
     def reset_step_state(self) -> None:
@@ -1861,6 +1871,22 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             got = ranges[level] = (fmt.min_row_bytes(hidden), fmt.max_row_bytes(hidden))
         return got
 
+    def _note_rowless_stage(self, seq: int) -> None:
+        """[theseus plan22] two_slo: a stage that sends no rows gets no
+        partial sums, so no agreed position. Every token sends a row, so it
+        should not happen; the first ten are logged, all are counted (the
+        count is logged on close)."""
+        self.rowless_stages += 1
+        if self.rowless_stages <= _ROWLESS_LOGGED:
+            logger.warning(
+                "AFD two_slo: stage with no rows on rank %d (seq %d)%s",
+                self.role_rank,
+                seq,
+                "; later ones are only counted"
+                if self.rowless_stages == _ROWLESS_LOGGED
+                else "",
+            )
+
     def _send_attn_delta(
         self,
         hidden_states: torch.Tensor,
@@ -1911,6 +1937,12 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         with _profile_range(f"afd_nixl.plan_wait[{stage}]"):
             self._wait_event(planned, "plan")
         plan = engine.finish_plan_local(pending)
+        if (
+            switch is not None
+            and switch.wants_combine
+            and not any(plan.send_counts[: self.ffn_size])
+        ):
+            self._note_rowless_stage(plan.seq)
         # Bytes per FFN rank: with one row size the row counts times the size
         # (no device work), else the totals ``prepare`` copied to host memory.
         totals = state.ffn_bytes(packed, plan.send_counts[: self.ffn_size])
