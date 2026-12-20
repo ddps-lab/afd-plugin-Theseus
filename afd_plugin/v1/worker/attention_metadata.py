@@ -106,7 +106,9 @@ class AFDMetadataProviderMixin:
                 idx: metadata for idx, metadata in enumerate(ubatch_dp_metadata)
             }
             if CTRL_FIXED_MSG:
-                self._afd_sent_ubatch_dp_metadata = (ubatch_slices, ubatch_dp_metadata)
+                self._afd_sent_ubatch_dp_metadata: (
+                    tuple[UBatchSlices, list[DPMetadata | AFDDPMetadata]] | None
+                ) = (ubatch_slices, ubatch_dp_metadata)
         else:
             dp_metadata = self._ensure_dp_metadata(dp_metadata)
             dp_metadata_list = {0: dp_metadata}

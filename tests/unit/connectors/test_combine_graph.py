@@ -13,6 +13,8 @@ functions.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 pytest.importorskip("torch")
@@ -177,19 +179,20 @@ def test_padded_sum_matches_the_eager_path(level, num_ffn, tokens, with_states, 
 
     # Fixed shapes, as the graph records it.
     t_pad = 8 if tokens <= 8 else 16
+    decode: Callable[[torch.Tensor], torch.Tensor] | None = None
     if size:
         rows = torch.cat(
             [r.view(torch.uint8).view(-1)[: t_pad * size] for r in regions]
         )
 
-        def decode(raw: torch.Tensor) -> torch.Tensor:
+        def decode_rows(raw: torch.Tensor) -> torch.Tensor:
             out = torch.empty(num_ffn * t_pad, HIDDEN)
             decode_combine(code, raw, out, hardware_e4m3=hardware)
             return out
 
+        decode = decode_rows
     else:
         rows = torch.cat([r[:t_pad] for r in regions])
-        decode = None
     stale = torch.randint(10**6, 10**7, (num_ffn * MAX_TOKENS,), generator=gen)
     perm_buf = stale.clone()
     perm_buf[:n] = perm
