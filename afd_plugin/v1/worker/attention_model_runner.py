@@ -48,6 +48,7 @@ from afd_plugin.v1.worker.attention_metadata import (
     AFDMetadataProviderMixin,
     _resolve_world_ranks,
 )
+from afd_plugin.v1.worker.cpu_pin import CPU_PIN, StageCorePin
 from afd_plugin.v1.worker.cuda_graph import validate_cuda_graph_mode
 from afd_plugin.v1.worker.ubatch_wrapper import AFDUBatchWrapper
 
@@ -90,6 +91,8 @@ class AFDAttentionModelRunner(AFDMetadataProviderMixin, GPUModelRunner):
         self._afd_suppress_metadata_send = False
         self._afd_transaction_counter = 0
         self.prof = create_afd_gpu_profiler("attention")
+        # AFD_ATTN_CPU_PIN: the stage threads' core (cpu_pin.py).
+        self._cpu_pin = StageCorePin() if CPU_PIN else None
 
     @staticmethod
     def parse_config(vllm_config: VllmConfig) -> AFDConfig:
@@ -362,6 +365,8 @@ class AFDAttentionModelRunner(AFDMetadataProviderMixin, GPUModelRunner):
             hostlog.step_begin(
                 getattr(scheduler_output, "total_num_scheduled_tokens", -1)
             )
+        if self._cpu_pin is not None:
+            self._cpu_pin.step()
         step_afd_gpu_profiler(self.prof)
         previous_is_graph_replaying = getattr(self, "_afd_is_graph_replaying", False)
         self._afd_is_graph_replaying = False

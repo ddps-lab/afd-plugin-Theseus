@@ -38,6 +38,7 @@ from afd_plugin.v1.worker.attention_metadata import (
     AFDMetadataProviderMixin,
     _resolve_world_ranks,
 )
+from afd_plugin.v1.worker.cpu_pin import CPU_PIN, StageCorePin
 from afd_plugin.validation import validate_gpu_model_runner_v2_config
 
 _AFD_FULLGRAPH_HOOK_MARKER = "_afd_fullgraph_replay_hook_active"
@@ -303,6 +304,8 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
             self._afd_suppress_metadata_send = False
             self._afd_transaction_counter = 0
             self.prof = create_afd_gpu_profiler("attention")
+            # AFD_ATTN_CPU_PIN: the stage threads' core (cpu_pin.py).
+            self._cpu_pin = StageCorePin() if CPU_PIN else None
         except BaseException:
             try:
                 if connector is not None:
@@ -413,6 +416,8 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
         is_profile: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         # ### PATCH START: scope AFD metadata provider/replay and profiler step.
+        if self._cpu_pin is not None and not dummy_run:
+            self._cpu_pin.step()
         step_afd_gpu_profiler(self.prof)
         with _use_afd_execution_context(
             self,
