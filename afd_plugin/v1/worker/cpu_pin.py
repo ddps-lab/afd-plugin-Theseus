@@ -15,7 +15,8 @@ interrupts' effective affinity), else the one with the fewest of those
 interrupts and NET_RX softirqs so far. With fewer than two physical cores
 nothing is pinned. At every later ``execute_model`` the threads that were not
 there at the previous one (started by any thread meanwhile) are moved off the
-core. Every decision and every thread's CPUs after the pin are logged.
+core. Every decision and every thread's CPUs after the pin are logged, with
+the process and its parent (the API server, whose CPUs are not changed).
 """
 
 from __future__ import annotations
@@ -206,14 +207,21 @@ class StageCorePin:
                 continue
         os.sched_setaffinity(0, stage)
         self._known = _threads()
+        parent = os.getppid()
         logger.info(
             "AFD_ATTN_CPU_PIN: stage threads (thread %d and the micro-batch "
-            "threads it starts) on CPUs %s; other threads on CPUs %s; "
+            "threads it starts) on CPUs %s; other threads of process %d (%s) "
+            "on CPUs %s; parent process %d (%s) not moved, on CPUs %s; "
             "interface %s, its interrupts on CPUs %s; cores (CPUs: has its "
             "interrupts, its interrupts + NET_RX so far) %s",
             tid,
             _cpu_text(stage),
+            os.getpid(),
+            _read("/proc/self/comm").strip(),
             _cpu_text(self._rest),
+            parent,
+            _read(f"/proc/{parent}/comm").strip(),
+            _cpu_text(os.sched_getaffinity(parent)),
             ifname or "-",
             _cpu_text(targets) or "-",
             " ".join(
