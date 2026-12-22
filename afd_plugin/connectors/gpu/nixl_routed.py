@@ -579,6 +579,26 @@ class _FfnTimes:
 # or 0: the model thread posts (the behaviour before this setting). The
 # aggregated engine's VLLM_P2P_NIXL_SEND_THREAD does the same.
 _SEND_THREAD = os.environ.get("AFD_NIXL_SEND_THREAD", "0") == "1"
+# AFD_NIXL_SEND_UNLOCKED=1: the send thread takes the lock above only around
+# the bookkeeping of a post (the link stamp, the slot's list of WRITEs), not
+# around the NIXL calls that post the WRITEs and notifications. Over TCP a
+# post returns only once most of the rows are in the sockets (NIXL's UCX post
+# runs the worker's progress loop until it makes no more progress), so with
+# the lock held the model thread's notification and WRITE polling waits about
+# the wire time of the stage's rows. The NIXL calls may then run on both
+# threads at once: with its progress thread the agent takes no lock of its own
+# (NIXL_THREAD_SYNC_NONE), its UCX worker is created thread-safe and the
+# backend guards its list of received notifications itself. Takes effect only
+# with AFD_NIXL_SEND_THREAD=1, the progress thread (AFD_NIXL_PROGRESS_THREAD
+# unset or 1) and without AFD_NIXL_SERIAL_WRITES: without the progress thread
+# the agent's notification call takes the agent's lock against every post
+# anyway, and the serial queue is decided before the post. Otherwise ignored
+# with a warning. Unset or 0: the lock covers the whole post (the behaviour
+# before this setting).
+_SEND_UNLOCKED_ASKED = os.environ.get("AFD_NIXL_SEND_UNLOCKED", "0") == "1"
+_SEND_UNLOCKED = (
+    _SEND_UNLOCKED_ASKED and _SEND_THREAD and _PROGRESS_THREAD and not _SERIAL_WRITES
+)
 # AFD_NIXL_HOST_GATHER=0: the FFN copies every Attention rank's share of every
 # receive region to the GPU with a copy of its own (the behaviour before this
 # setting: regions x Attention ranks copies per stage). Unset or 1: when the
@@ -763,7 +783,9 @@ class _SendThread:
                     hostlog.note(hostlog.SEND_GPU_DONE, slot, seq)
                 with (
                     _profile_range(f"afd_nixl.send_post[{slot}]"),
-                    connector._lock,
+                    # AFD_NIXL_SEND_UNLOCKED: the post takes it around its
+                    # bookkeeping only.
+                    contextlib.nullcontext() if _SEND_UNLOCKED else connector._lock,
                 ):
                     if log:
                         hostlog.note(hostlog.SEND_LOCKED, slot, seq)
@@ -1120,8 +1142,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         logger.info(
             "NIXL routed AFD connector ready: role=%s world_rank=%d peers=%s "
             "region_rows=%d slots=%d backend=%s progress_thread=%s "
-            "serial_writes=%s eager_notif=%s send_thread=%s host_gather=%s "
-            "pack_direct=%s wait_at_pack=%s graph_gather=%s",
+            "serial_writes=%s eager_notif=%s send_thread=%s send_unlocked=%s "
+            "host_gather=%s pack_direct=%s wait_at_pack=%s graph_gather=%s",
             self.afd_config.role,
             self.world_rank,
             list(self._peer_agents),
@@ -1132,11 +1154,21 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             _SERIAL_WRITES,
             _EAGER_NOTIF,
             _SEND_THREAD,
+            _SEND_UNLOCKED,
             _HOST_GATHER,
             _PACK_DIRECT,
             _WAIT_AT_PACK,
             ATTN_GRAPH_GATHER,
         )
+        if _SEND_UNLOCKED_ASKED and not _SEND_UNLOCKED:
+            logger.warning(
+                "AFD_NIXL_SEND_UNLOCKED=1 ignored: it needs AFD_NIXL_SEND_THREAD=1, "
+                "the NIXL progress thread and AFD_NIXL_SERIAL_WRITES=0 (send_thread=%s "
+                "progress_thread=%s serial_writes=%s)",
+                _SEND_THREAD,
+                _PROGRESS_THREAD,
+                _SERIAL_WRITES,
+            )
         if _DEBUG:
             # kill -USR1 <pid>: every thread's stack, the process keeps running.
             faulthandler.register(signal.SIGUSR1, all_threads=True)
@@ -1258,10 +1290,11 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         xferlog = self.__dict__.get("_xferlog")
         if pacer is None and xferlog is None:
             return notif
-        now = time.monotonic_ns()
-        arrival = now if pacer is None else pacer.arrival_ns(nbytes, now)
-        if xferlog is not None:
-            xferlog.add("S", now, arrival, peer, nbytes, notif)
+        with self._post_lock():
+            now = time.monotonic_ns()
+            arrival = now if pacer is None else pacer.arrival_ns(nbytes, now)
+            if xferlog is not None:
+                xferlog.add("S", now, arrival, peer, nbytes, notif)
         if pacer is None:
             return notif
         return link_pacer.stamp(
@@ -1302,13 +1335,21 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         _mark(f"afd_nixl.write_post[{write.slot}:{notif}:{write.peer}]")
         if state == XFER_FAILED:
             raise RuntimeError(f"NIXL WRITE to world rank {write.peer} failed to post")
-        self._writes.setdefault(write.slot, []).append(handle)
+        with self._post_lock():
+            self._writes.setdefault(write.slot, []).append(handle)
         # A WRITE that completed at the post has sent its notification already
         # (NIXL sends it there; AFD_NIXL_EAGER_NOTIF: just above), so it holds
         # nothing back.
         if _SERIAL_WRITES and state != XFER_DONE:
             self._active_write[write.peer] = handle
         return state
+
+    def _post_lock(self) -> contextlib.AbstractContextManager[Any]:
+        """The lock around the bookkeeping of a post: the connector lock when
+        the send thread posts without holding it (AFD_NIXL_SEND_UNLOCKED; a
+        caller on the model thread holds it already and takes it again, the
+        lock being reentrant), else nothing, the caller holding it."""
+        return self._lock if _SEND_UNLOCKED else contextlib.nullcontext()
 
     def _start_queued_writes(self, done: list[Any]) -> None:
         """``AFD_NIXL_SERIAL_WRITES``: the WRITEs of ``done`` have completed;
