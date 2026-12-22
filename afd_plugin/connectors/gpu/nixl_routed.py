@@ -661,6 +661,9 @@ XFER_DONE = "DONE"
 XFER_FAILED = "ERR"
 # State reported for a WRITE that is queued behind another one to its peer.
 XFER_QUEUED = "QUEUED"
+# AFD_HOSTLOG: what the polling loop of one peer wait did (hostlog kinds
+# 24-26), summed over the wait in a list indexed by these.
+_ACC_PASSES, _ACC_SERVICE, _ACC_LOCK, _ACC_CHECK, _ACC_NOTIFS, _ACC_LAST = range(6)
 
 
 def _agent_name(world_rank: int) -> str:
@@ -1368,18 +1371,27 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     del self._writes[write.slot]
                 self._start_write(write)
 
-    def _service_writes(self) -> None:
+    def _service_writes(self, acc: list[int] | None = None) -> None:
         """Make progress without blocking: post the partial sums whose experts
         kernel has finished and release the WRITEs that have completed.
 
         NIXL sends the notification of a WRITE that was still in flight when
         it was posted only once its state is checked, so every host wait
         calls this in its loop and the peers see the rows promptly.
+        ``acc``: a peer wait's sums for AFD_HOSTLOG (``_ACC_*``).
         """
+        if acc is None:
+            with self._lock:
+                self._service_writes_locked()
+            return
+        start = time.perf_counter_ns()
         with self._lock:
-            self._service_writes_locked()
+            locked = time.perf_counter_ns()
+            self._service_writes_locked(acc)
+        acc[_ACC_LOCK] += locked - start
+        acc[_ACC_SERVICE] += time.perf_counter_ns() - start
 
-    def _service_writes_locked(self) -> None:
+    def _service_writes_locked(self, acc: list[int] | None = None) -> None:
         assert self.agent is not None
         # The staging copies are in stage order on one compute stream, so
         # the first unfinished one blocks the later ones as well.
@@ -1392,7 +1404,12 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 if isinstance(handle, QueuedWrite):
                     remaining.append(handle)
                     continue
-                state = self.agent.check_xfer_state(handle)
+                if acc is None:
+                    state = self.agent.check_xfer_state(handle)
+                else:
+                    checked = time.perf_counter_ns()
+                    state = self.agent.check_xfer_state(handle)
+                    acc[_ACC_CHECK] += time.perf_counter_ns() - checked
                 if state == XFER_IN_FLIGHT:
                     remaining.append(handle)
                 elif state == XFER_DONE:
@@ -1408,15 +1425,26 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         if _SERIAL_WRITES and done:
             self._start_queued_writes(done)
 
-    def _wait_until(self, done: Callable[[], bool], what: str) -> None:
-        """Poll ``done`` (servicing the WRITEs meanwhile) until it holds."""
+    def _wait_until(
+        self, done: Callable[[], bool], what: str, acc: list[int] | None = None
+    ) -> None:
+        """Poll ``done`` (servicing the WRITEs meanwhile) until it holds.
+        ``acc`` (AFD_HOSTLOG, a peer wait): sums what the passes did and writes
+        them when the wait ends (hostlog kinds 24-26)."""
         start = time.monotonic()
         deadline = start + TRANSFER_TIMEOUT_S
         report = start + _DEBUG_WAIT_S
         start_ns = time.monotonic_ns() if _WAITLOG_PATH or _STAGELOG_PATH else 0
         while True:
-            self._service_writes()
-            finished = done()
+            if acc is None:
+                self._service_writes()
+                finished = done()
+            else:
+                passed = time.perf_counter_ns()
+                acc[_ACC_PASSES] += 1
+                self._service_writes(acc)
+                finished = done()
+                acc[_ACC_LAST] = time.perf_counter_ns() - passed
             # After done(): a send thread job it saw finish has recorded its
             # error by then.
             if self._send_error is not None:
@@ -1424,6 +1452,12 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     "NIXL routed connector: the send thread failed"
                 ) from self._send_error
             if finished:
+                if acc is not None:
+                    hostlog.note(
+                        hostlog.WAIT_PASSES, acc[_ACC_PASSES], acc[_ACC_SERVICE]
+                    )
+                    hostlog.note(hostlog.WAIT_LOCKS, acc[_ACC_LOCK], acc[_ACC_CHECK])
+                    hostlog.note(hostlog.WAIT_NOTIFS, acc[_ACC_NOTIFS], acc[_ACC_LAST])
                 if _WAITLOG_PATH:
                     _waitlog_add(start_ns, what)
                 stagelog = self.__dict__.get("_stagelog")
@@ -1502,16 +1536,24 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             self._sending[slot] = self._sending.get(slot, 0) + 1
         self._sender.jobs.put((slot, event, post, seq))
 
-    def _collect_notifs(self) -> None:
+    def _collect_notifs(self, acc: list[int] | None = None) -> None:
         """Move the notifications NIXL has received into ``_notifs``. With the
         link limit on, a stamped notification goes in only once its arrival
         time has come (until then the rows it announces count as still on the
-        link)."""
+        link). ``acc``: a peer wait's sums for AFD_HOSTLOG (``_ACC_*``)."""
         assert self.agent is not None
         held = self.__dict__.get("_held_notifs")
         xferlog = self.__dict__.get("_xferlog")
-        with self._lock:
-            new = self.agent.get_new_notifs()
+        if acc is None:
+            with self._lock:
+                new = self.agent.get_new_notifs()
+        else:
+            start = time.perf_counter_ns()
+            with self._lock:
+                locked = time.perf_counter_ns()
+                new = self.agent.get_new_notifs()
+            acc[_ACC_LOCK] += locked - start
+            acc[_ACC_NOTIFS] += time.perf_counter_ns() - locked
         for name, notifs in new.items():
             self._dbg("notifs from %s: %s", name, notifs)
             for notif in notifs:
@@ -1566,19 +1608,22 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         ``values[peer]``.
         """
         missing = {self._peer_agents[peer]: notif for peer, notif in expected.items()}
+        peers = {self._peer_agents[peer]: peer for peer in expected}
         if values is not None:
-            peers = {self._peer_agents[peer]: peer for peer in expected}
             missing = {name: notif + b":" for name, notif in missing.items()}
         if kv_gap:
             _kv_inbound_wait()
+        acc = [0] * (_ACC_LAST + 1) if hostlog.HOSTLOG_PATH else None
 
         def done() -> bool:
-            self._collect_notifs()
+            self._collect_notifs(acc)
             if values is None:
                 for name in [
                     n for n in missing if missing[n] in self._notifs.get(n, [])
                 ]:
                     self._notifs[name].remove(missing.pop(name))
+                    if acc is not None:
+                        hostlog.note(hostlog.NOTIF_SEEN, peers[name], acc[_ACC_PASSES])
             else:
                 for name in list(missing):
                     head = missing[name]
@@ -1588,12 +1633,16 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                             notifs.remove(notif)
                             values[peers[name]] = notif[len(head) :]
                             del missing[name]
+                            if acc is not None:
+                                hostlog.note(
+                                    hostlog.NOTIF_SEEN, peers[name], acc[_ACC_PASSES]
+                                )
                             break
             if kv_gap and missing:
                 _kv_inbound_poll()
             return not missing
 
-        self._wait_until(done, f"notification from {sorted(missing)}")
+        self._wait_until(done, f"notification from {sorted(missing)}", acc)
 
     def _wait_counts(
         self, prefix: bytes, peers: list[int]
@@ -1605,9 +1654,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         announced."""
         missing = {self._peer_agents[peer]: peer for peer in peers}
         counts: dict[int, tuple[int, int | None, int | None, int | None]] = {}
+        acc = [0] * (_ACC_LAST + 1) if hostlog.HOSTLOG_PATH else None
 
         def done() -> bool:
-            self._collect_notifs()
+            self._collect_notifs(acc)
             for name in list(missing):
                 notifs = self._notifs.get(name, [])
                 for notif in notifs:
@@ -1617,11 +1667,14 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                         size = fields[1] if len(fields) > 1 else None
                         level = fields[2] if len(fields) > 2 else None
                         want = fields[3] if len(fields) > 3 else None
-                        counts[missing.pop(name)] = (fields[0], size, level, want)
+                        peer = missing.pop(name)
+                        counts[peer] = (fields[0], size, level, want)
+                        if acc is not None:
+                            hostlog.note(hostlog.NOTIF_SEEN, peer, acc[_ACC_PASSES])
                         break
             return not missing
 
-        self._wait_until(done, f"notification {prefix!r} from {sorted(missing)}")
+        self._wait_until(done, f"notification {prefix!r} from {sorted(missing)}", acc)
         return counts
 
     def _gather_rows(self, parts: list[torch.Tensor], out: torch.Tensor) -> None:

@@ -27,6 +27,17 @@ The routed NIXL connector's waits for the peers (a = stage, b = plan seq):
   22 / 23 FFN: the wait for a stage's rows (their counts) begins / ends
 A stage's dispatch and combine on the two sides share the plan seq, so the
 host times of one round trip can be matched across the processes.
+What the waiting thread did during one of those waits (written right before
+its 21 / 23, so they belong to the wait that ends there; ns of
+``time.perf_counter_ns``):
+  24 a = passes of the polling loop, b = ns in the WRITE servicing
+     (``_service_writes``: the connector lock and the WRITE checks)
+  25 a = ns waiting for the connector lock (WRITE servicing and notification
+     collecting), b = ns in the NIXL WRITE checks (``check_xfer_state``)
+  26 a = ns in the NIXL notification call (``get_new_notifs``), b = ns of the
+     last pass (the one that found the last notification)
+  27 a peer's notification was found (a = the peer's world rank, b = the pass
+     it was found in); one per peer, before the wait's 24
 """
 
 from __future__ import annotations
@@ -55,6 +66,10 @@ COMBINE_WAIT = 20
 COMBINE_WAITED = 21
 DISPATCH_WAIT = 22
 DISPATCH_WAITED = 23
+WAIT_PASSES = 24
+WAIT_LOCKS = 25
+WAIT_NOTIFS = 26
+NOTIF_SEEN = 27
 
 _buf: list[bytes] = []
 _lock = threading.Lock()
