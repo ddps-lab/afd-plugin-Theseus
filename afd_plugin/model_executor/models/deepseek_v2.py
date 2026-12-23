@@ -52,6 +52,7 @@ from afd_plugin.model_executor.models.attention_full_graph import (
     FullAttentionGraphs,
     force_one_split,
     kv_layer_connector,
+    step_key,
 )
 from afd_plugin.model_executor.models.routed_moe import (
     ResidualRecordingRMSNorm,
@@ -944,10 +945,8 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
             )
             return self._graphed_post_attention(attn_output, res)
 
-        # The micro-batch's step: a forward context of its own, with the
-        # metadata and the slots made for it.
         step = (
-            (get_forward_context(), attn_metadata, slot_mapping)
+            step_key(get_forward_context(), attn_metadata, slot_mapping)
             if ATTN_GRAPH_STEP_INPUTS
             else None
         )

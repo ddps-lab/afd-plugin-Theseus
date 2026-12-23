@@ -27,6 +27,7 @@ from afd_plugin.model_executor.models.attention_full_graph import (  # noqa: E40
     FullAttentionGraphs,
     FullGraphVerifier,
     decode_graph_inputs,
+    step_key,
 )
 from afd_plugin.model_executor.models.segment_graphs import (  # noqa: E402
     SegmentGraphs,
@@ -171,6 +172,55 @@ def test_step_inputs_are_copied_once_per_step(monkeypatch: pytest.MonkeyPatch) -
     assert run(0, 3, 20, (two, shared)) == [20, 21, 22]
     assert run(1, 2, 30, (two, shared)) == [30, 31]
     assert run(0, 3, 40, None) == [40, 41, 42]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs")
+def test_step_key_holds_across_the_slices_vllm_cuts_per_layer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The layers of a micro-batch get equal slices of the step's slots, each
+    a tensor of its own (gpu_model_runner's slot mappings per ubatch): the key
+    holds for them, and not for another micro-batch, metadata or context."""
+    monkeypatch.setattr(segment_graphs, "GRAPH_ROW_STEP", 8)
+    graphs = SegmentGraphs("test", torch.cuda.Stream())
+    slots = torch.arange(16, device="cuda")
+    context, metadata = object(), object()
+
+    def run(layer: int, part: slice, key: tuple[object, ...]) -> list[int]:
+        read = graphs.run(
+            layer, 0, lambda x: (x + 0,), [slots[part]], step=key, step_from=0
+        )
+        return read[0].tolist()
+
+    first, second = slice(0, 4), slice(4, 8)
+    for layer in (0, 1, 0):
+        assert run(layer, first, step_key(context, metadata, slots[first])) == [
+            0,
+            1,
+            2,
+            3,
+        ]
+    slots += 100  # not something a step does: shows which replays copy
+    assert run(1, first, step_key(context, metadata, slots[first])) == [0, 1, 2, 3]
+    assert run(1, second, step_key(context, metadata, slots[second])) == [
+        104,
+        105,
+        106,
+        107,
+    ]
+    assert run(1, first, step_key(context, object(), slots[first])) == [
+        100,
+        101,
+        102,
+        103,
+    ]
+    slots += 100
+    assert run(1, first, step_key(object(), metadata, slots[first])) == [
+        200,
+        201,
+        202,
+        203,
+    ]
 
 
 def test_verifier_reads_the_entries_the_kv_cache_write_put_at_the_slots() -> None:

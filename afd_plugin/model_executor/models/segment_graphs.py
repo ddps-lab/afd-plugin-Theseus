@@ -108,8 +108,8 @@ class SegmentGraphs:
         the KV cache write skips).
         ``step``: objects that stand for the contents of the inputs from index
         ``step_from`` on, which ``fn`` must not write: while a slot's replays
-        come with the same objects (the layers of one step), those inputs are
-        copied once."""
+        come with the same ones (the layers of one step), those inputs are
+        copied once. Compared by identity, ints (addresses) by value."""
         rows = int(inputs[0].shape[0])
         if rows == 0:
             return tuple(fn(*inputs))
@@ -140,7 +140,10 @@ class SegmentGraphs:
                 held is not None
                 and held[1] == rows
                 and len(held[0]) == len(step)
-                and all(a is b for a, b in zip(held[0], step, strict=True))
+                and all(
+                    a is b or (type(a) is int and a == b)
+                    for a, b in zip(held[0], step, strict=True)
+                )
             ):
                 in_place = step_from
             else:

@@ -115,6 +115,17 @@ def decode_graph_inputs(
     return attn_metadata.seq_lens, attn_metadata.block_table[:rows], slot_mapping[:rows]
 
 
+def step_key(
+    forward_context: Any, attn_metadata: Any, slot_mapping: torch.Tensor
+) -> tuple[object, ...]:
+    """What stands for the graph inputs the layers of a micro-batch's step
+    share (``SegmentGraphs.run``): its forward context, the metadata made for
+    it, and where its slots are. vLLM slices the slots anew for every layer,
+    so their tensors differ while their memory is the same; the context keeps
+    that memory for as long as the key holds it."""
+    return (forward_context, attn_metadata, slot_mapping.data_ptr())
+
+
 def force_one_split(attn_layer: Any) -> None:
     """AFD_ATTN_FORCE_SPLITS: the eager FlashAttention call of this step's
     micro-batch runs one KV split, as the graph does (no attention layer, as
