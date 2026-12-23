@@ -81,6 +81,10 @@ class SegmentGraphs:
         self._buffers: dict[
             tuple[int, int], tuple[list[torch.Tensor], list[torch.Tensor]]
         ] = {}
+        # (slot, padded rows) -> the ``step`` and rows whose step inputs its
+        # static buffers hold (``run``). Holding the objects keeps their
+        # identity from being reused.
+        self._step_inputs: dict[tuple[int, int], tuple[tuple[object, ...], int]] = {}
         self._capture_stopped = False
 
     @property
@@ -94,12 +98,18 @@ class SegmentGraphs:
         fn: Callable[..., Sequence[torch.Tensor]],
         inputs: Sequence[torch.Tensor],
         fills: Mapping[int, int] | None = None,
+        step: tuple[object, ...] | None = None,
+        step_from: int = 0,
     ) -> tuple[torch.Tensor, ...]:
         """``fn(*inputs)`` from the graph of (``layer_idx``, ``slot``, padded
         rows). Every input and output has the rows on its first dimension.
         ``fills``: inputs (by index) whose padding rows hold this value instead
         of stale ones, also while a graph is recorded (e.g. -1 slots, which
-        the KV cache write skips)."""
+        the KV cache write skips).
+        ``step``: objects that stand for the contents of the inputs from index
+        ``step_from`` on, which ``fn`` must not write: while a slot's replays
+        come with the same objects (the layers of one step), those inputs are
+        copied once."""
         rows = int(inputs[0].shape[0])
         if rows == 0:
             return tuple(fn(*inputs))
@@ -122,11 +132,28 @@ class SegmentGraphs:
                 return tuple(fn(*inputs))
             graph = self._capture(layer_idx, slot, padded, fn, inputs, fills)
         static_in, static_out = self._buffers[(slot, padded)]
-        for buf, x in zip(static_in, inputs, strict=True):
-            buf[:rows].copy_(x)
+        # The inputs from here on are in the static buffers already.
+        in_place = len(static_in)
+        if step is not None:
+            held = self._step_inputs.get((slot, padded))
+            if (
+                held is not None
+                and held[1] == rows
+                and len(held[0]) == len(step)
+                and all(a is b for a, b in zip(held[0], step, strict=True))
+            ):
+                in_place = step_from
+            else:
+                self._step_inputs[(slot, padded)] = (step, rows)
+        else:
+            self._step_inputs.pop((slot, padded), None)
+        for i, (buf, x) in enumerate(zip(static_in, inputs, strict=True)):
+            if i < in_place:
+                buf[:rows].copy_(x)
         if fills and rows < padded:
             for i, value in fills.items():
-                static_in[i][rows:].fill_(value)
+                if i < in_place:
+                    static_in[i][rows:].fill_(value)
         verifier = self.verifier
         if verifier is not None:
             # The inputs the replay reads, before its in-place ops (the
@@ -176,6 +203,8 @@ class SegmentGraphs:
                 len(self._graphs),
             )
         static_in, static_out = bufs
+        # The static inputs no longer hold a step's.
+        self._step_inputs.pop((slot, padded), None)
         for i, value in fills.items():
             static_in[i].fill_(value)
         current = torch.cuda.current_stream()

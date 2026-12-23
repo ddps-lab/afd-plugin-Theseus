@@ -46,7 +46,9 @@ from afd_plugin.model_executor.models.attention_full_graph import (
     ATTN_FORCE_SPLITS,
     ATTN_GRAPH_FULL,
     ATTN_GRAPH_FULL_VERIFY,
+    ATTN_GRAPH_STEP_INPUTS,
     SLOT_INPUT,
+    STEP_INPUTS_FROM,
     FullAttentionGraphs,
     force_one_split,
     kv_layer_connector,
@@ -942,12 +944,21 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
             )
             return self._graphed_post_attention(attn_output, res)
 
+        # The micro-batch's step: a forward context of its own, with the
+        # metadata and the slots made for it.
+        step = (
+            (get_forward_context(), attn_metadata, slot_mapping)
+            if ATTN_GRAPH_STEP_INPUTS
+            else None
+        )
         hidden_states, residual, topk_weights, topk_ids = full.graphs.run(
             self.layer_idx,
             slot,
             layer_fn,
             [hidden_states, residual, positions, *inputs],
             fills={SLOT_INPUT: -1},
+            step=step,
+            step_from=STEP_INPUTS_FROM,
         )
         if mark is not None:
             mark(slot, 5)

@@ -19,6 +19,11 @@ FlashAttention 2 picks its KV split count from the batch when called eagerly
 runs one split. AFD_ATTN_FORCE_SPLITS=1 makes the eager attention run one
 split too, so that both paths compute the same.
 
+AFD_ATTN_GRAPH_STEP_INPUTS=1 (with AFD_ATTN_GRAPH_FULL): the sequence lengths,
+the block table rows and the slots are the same for every layer of a
+micro-batch's step, so they are copied into the static buffers at its first
+full-graph replay of the step only. Without it every replay copies them.
+
 AFD_ATTN_GRAPH_FULL_VERIFY=1 (a test switch) checks every replay against the
 eager path on the same inputs: with AFD_ATTN_GRAPH_FULL every full-graph replay
 (``FullGraphVerifier``), and with or without it every pre/post-attention graph
@@ -48,6 +53,7 @@ logger = init_logger(f"vllm.{__name__}")
 
 ATTN_GRAPH_FULL = os.environ.get("AFD_ATTN_GRAPH_FULL", "0") == "1"
 ATTN_FORCE_SPLITS = os.environ.get("AFD_ATTN_FORCE_SPLITS", "0") == "1"
+ATTN_GRAPH_STEP_INPUTS = os.environ.get("AFD_ATTN_GRAPH_STEP_INPUTS", "0") == "1"
 ATTN_GRAPH_FULL_VERIFY = os.environ.get("AFD_ATTN_GRAPH_FULL_VERIFY", "0") == "1"
 VERIFY_OUTPUTS = ("hidden_states", "residual", "topk_weights", "topk_ids")
 # KV splits of the graphed FlashAttention call.
@@ -55,6 +61,9 @@ GRAPH_SPLITS = 1
 # Index of the slots among the graph inputs (hidden states, residual,
 # positions, sequence lengths, block table, slots).
 SLOT_INPUT = 5
+# The first input that is the same for every layer of a step: the sequence
+# lengths; the block table rows and the slots follow.
+STEP_INPUTS_FROM = 3
 
 
 def _flash_attention_types() -> tuple[Any, Any] | None:

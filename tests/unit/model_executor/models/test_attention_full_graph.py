@@ -137,6 +137,42 @@ def test_padding_slots_are_minus_one_while_recorded_and_replayed(
     assert static_slots.tolist() == [7, 8] + [-1] * 6
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs")
+def test_step_inputs_are_copied_once_per_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``run`` with ``step``: the inputs from ``step_from`` on go into the
+    static buffers at the slot's first replay of a step; another step, row
+    count or a recording since then copies them again."""
+    monkeypatch.setattr(segment_graphs, "GRAPH_ROW_STEP", 8)
+    graphs = SegmentGraphs("test", torch.cuda.Stream())
+
+    def fn(x: torch.Tensor, slots: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return (x + slots[:, None], slots + 0)
+
+    def run(layer: int, rows: int, first: int, step: tuple[object, ...] | None):
+        """Replay with slots from ``first`` on; the slots the graph read."""
+        x = torch.full((rows, 4), float(layer), device="cuda")
+        slots = torch.arange(first, first + rows, device="cuda")
+        out, read = graphs.run(
+            layer, 0, fn, [x, slots], fills={1: -1}, step=step, step_from=1
+        )
+        # The other inputs are copied at every replay.
+        assert torch.equal(out, x + read[:, None])
+        assert graphs._buffers[(0, 8)][0][1][rows:].tolist() == [-1] * (8 - rows)
+        return read.tolist()
+
+    one, two, shared = object(), object(), object()
+    assert run(0, 3, 10, (one, shared)) == [10, 11, 12]
+    # A layer recorded in the step: the recording overwrote the slots.
+    assert run(1, 3, 10, (one, shared)) == [10, 11, 12]
+    # The same step: the slots stay as they are (other values show it).
+    assert run(0, 3, 50, (one, shared)) == [10, 11, 12]
+    assert run(1, 3, 50, (one, shared)) == [10, 11, 12]
+    # Another step, then another row count of it, then no step given.
+    assert run(0, 3, 20, (two, shared)) == [20, 21, 22]
+    assert run(1, 2, 30, (two, shared)) == [30, 31]
+    assert run(0, 3, 40, None) == [40, 41, 42]
+
+
 def test_verifier_reads_the_entries_the_kv_cache_write_put_at_the_slots() -> None:
     """The entries compared are where FlashAttention's cache write puts a
     token's K and V (logical shape blocks, KV heads, block size, 2 x head)."""
