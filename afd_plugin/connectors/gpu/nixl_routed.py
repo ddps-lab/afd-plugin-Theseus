@@ -360,6 +360,14 @@ _STAGELOG_RECORD = struct.Struct(f"<{len(STAGELOG_FIELDS)}q")
 _STAGELOG_COUNT_LATE = bool(_STAGELOG_PATH) and (
     os.environ.get("AFD_NIXL_STAGELOG_COUNT_LATE", "0") == "1"
 )
+# AFD_NIXL_FFN_TIMES_COUNT_LATE=1 (format rule two_slo, FFN): the same for
+# the count that goes to the Attention ranks with a stage's GPU time
+# (_FfnTimes). Which stage a notification carries and its active experts and
+# rows stay the same: the stage is still chosen by its end on the GPU, and
+# its ids, copied right behind that end, are waited for if they are not in
+# yet. With both settings the ids are copied once. Unset or 0: counted on the
+# compute stream before the stage starts.
+_FFN_TIMES_COUNT_LATE = os.environ.get("AFD_NIXL_FFN_TIMES_COUNT_LATE", "0") == "1"
 # AFD_NIXL_STAGELOG_SUB=1 (with AFD_NIXL_STAGELOG): an Attention stage's host
 # clock at points between its start and its plan wait, appended to
 # <prefix>-sub.<pid>.bin (STAGELOG_SUB_FIELDS: the stage's seq, layer, slot
@@ -409,25 +417,66 @@ class _OpenStage:
 
 @dataclass
 class _HostIds:
-    """AFD_NIXL_STAGELOG_COUNT_LATE: a stage's ids on their way to the host."""
+    """The late counts (AFD_NIXL_STAGELOG_COUNT_LATE,
+    AFD_NIXL_FFN_TIMES_COUNT_LATE): a stage's ids on their way to the host."""
 
     block: torch.Tensor
     num_ids: int
     landed: torch.cuda.Event
+    # Counts still to be taken from the block.
+    users: int = 1
 
-    def count(self) -> int:
-        """The experts the ids name (ids < 0 are padding), once landed."""
+    def count(self, first: int = 0, end: int | None = None) -> int:
+        """The experts in ``[first, end)`` the ids name (ids < 0 are
+        padding), once landed."""
         ids = self.block[: self.num_ids].numpy()
-        return int(np.count_nonzero(np.bincount(ids[ids >= 0])))
+        return int(np.count_nonzero(np.bincount(ids[ids >= 0])[first:end]))
+
+
+class _HostIdBlocks:
+    """Pinned blocks for the ids of the late counts, used again once counted."""
+
+    _MIN_IDS = 4096
+
+    def __init__(self, device: torch.device) -> None:
+        self._pin = device.type == "cuda"
+        self._free: list[torch.Tensor] = []
+        self._lock = threading.Lock()
+
+    def copy(
+        self, topk_ids: torch.Tensor, stream: torch.cuda.Stream, users: int = 1
+    ) -> _HostIds:
+        """Enqueue the copy of ``topk_ids`` to the host on ``stream``, the
+        current one (entering a stream context costs more than the copy), for
+        ``users`` counts."""
+        num_ids = topk_ids.numel()
+        with self._lock:
+            block = self._free.pop() if self._free else None
+        if block is None or block.numel() < num_ids or block.dtype != topk_ids.dtype:
+            size = max(self._MIN_IDS, 1 << num_ids.bit_length())
+            block = torch.empty(size, dtype=topk_ids.dtype, pin_memory=self._pin)
+        block[:num_ids].copy_(topk_ids.reshape(-1), non_blocking=True)
+        topk_ids.record_stream(stream)
+        landed = torch.cuda.Event()
+        landed.record(stream)
+        return _HostIds(block, num_ids, landed, users)
+
+    def release(self, ids: _HostIds) -> None:
+        """One of the block's counts is taken (or not wanted any more)."""
+        with self._lock:
+            ids.users -= 1
+            if not ids.users:
+                self._free.append(ids.block)
 
 
 class _StageLog:
     """AFD_NIXL_STAGELOG: stages waiting for their events, written in order."""
 
     _ACTIVE_SLOTS = 4096
-    _MIN_HOST_IDS = 4096
 
-    def __init__(self, prefix: str, device: torch.device) -> None:
+    def __init__(
+        self, prefix: str, device: torch.device, blocks: _HostIdBlocks | None = None
+    ) -> None:
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
         self._fd = os.open(f"{prefix}.{os.getpid()}.bin", flags, 0o644)
         self._offset = time.time_ns() - time.monotonic_ns()
@@ -436,14 +485,13 @@ class _StageLog:
         ] = deque()
         self._lock = threading.Lock()
         self._local = threading.local()
-        self._pin = device.type == "cuda"
         # FFN: active expert counts, copied to the host before the stage starts.
         self._active = torch.zeros(
             self._ACTIVE_SLOTS, dtype=torch.int64, pin_memory=device.type == "cuda"
         )
         self._next_active = 0
-        # AFD_NIXL_STAGELOG_COUNT_LATE: pinned blocks no stage is using.
-        self._id_blocks: list[torch.Tensor] = []
+        # AFD_NIXL_STAGELOG_COUNT_LATE: where the ids of ``finish`` come from.
+        self._id_blocks = blocks or _HostIdBlocks(device)
         # AFD_NIXL_STAGELOG_SUB: opened at the first record (Attention only).
         self._sub_path = f"{prefix}-sub.{os.getpid()}.bin" if _STAGELOG_SUB else ""
         self._sub_flags = flags
@@ -501,23 +549,6 @@ class _StageLog:
             self._active[slot].copy_(hit[1:].sum(), non_blocking=True)
         return slot
 
-    def copy_ids(self, topk_ids: torch.Tensor, stream: torch.cuda.Stream) -> _HostIds:
-        """AFD_NIXL_STAGELOG_COUNT_LATE: enqueue the copy of ``topk_ids`` to
-        the host on ``stream``; its experts are counted when the stage's record
-        is written."""
-        num_ids = topk_ids.numel()
-        with self._lock:
-            block = self._id_blocks.pop() if self._id_blocks else None
-        if block is None or block.numel() < num_ids or block.dtype != topk_ids.dtype:
-            size = max(self._MIN_HOST_IDS, 1 << num_ids.bit_length())
-            block = torch.empty(size, dtype=topk_ids.dtype, pin_memory=self._pin)
-        with torch.cuda.stream(stream):
-            block[:num_ids].copy_(topk_ids.reshape(-1), non_blocking=True)
-            topk_ids.record_stream(stream)
-            landed = torch.cuda.Event()
-            landed.record(stream)
-        return _HostIds(block, num_ids, landed)
-
     def finish(
         self,
         fields: list[int],
@@ -551,11 +582,25 @@ class _StageLog:
                     fields[11] = int(self._active[active])
                 if ids is not None:
                     fields[11] = ids.count()
-                    self._id_blocks.append(ids.block)
+                    self._id_blocks.release(ids)
                 fields[4] += self._offset
                 out.append(_STAGELOG_RECORD.pack(*fields))
         if out:
             os.write(self._fd, b"".join(out))
+
+
+@dataclass
+class _FfnStage:
+    """_FfnTimes: a stage being timed, and where its active experts are."""
+
+    start: torch.cuda.Event
+    # The count on its way to the host, or (AFD_NIXL_FFN_TIMES_COUNT_LATE) the
+    # ids to count: on the GPU, then on their way to the host.
+    slot: int = -1
+    topk_ids: torch.Tensor | None = None
+    ids: _HostIds | None = None
+    end: torch.cuda.Event | None = None
+    rows: int = 0
 
 
 class _FfnTimes:
@@ -564,20 +609,27 @@ class _FfnTimes:
     experts (those of this FFN rank, ids ``[first, end)``, that a received row
     names) and its rows, for the paced KV pull of the Attention ranks. Each
     partial sums' notification carries the latest stage measured since the
-    one before, if any."""
+    one before, if any. ``blocks`` (AFD_NIXL_FFN_TIMES_COUNT_LATE): the
+    experts are counted on the host from a copy of the ids made after the
+    stage (``copy_ids``), instead of on the compute stream before it."""
 
     _SLOTS = 64
 
-    def __init__(self, device: torch.device, first: int, end: int) -> None:
+    def __init__(
+        self,
+        device: torch.device,
+        first: int,
+        end: int,
+        blocks: _HostIdBlocks | None = None,
+    ) -> None:
         self._first, self._end = first, end
         self._active = torch.zeros(
             self._SLOTS, dtype=torch.int64, pin_memory=device.type == "cuda"
         )
         self._next = 0
-        self._open: dict[int, tuple[torch.cuda.Event, int]] = {}
-        self._pending: deque[tuple[torch.cuda.Event, torch.cuda.Event, int, int]] = (
-            deque()
-        )
+        self._blocks = blocks
+        self._open: dict[int, _FfnStage] = {}
+        self._pending: deque[_FfnStage] = deque()
 
     def open(
         self,
@@ -589,6 +641,11 @@ class _FfnTimes:
         """A stage's rows are in: count its experts and start its time on the
         compute stream (skipped while all slots wait)."""
         if len(self._pending) + len(self._open) >= self._SLOTS:
+            return
+        if self._blocks is not None:
+            start = torch.cuda.Event(enable_timing=True)
+            start.record(stream)
+            self._open[stage] = _FfnStage(start, topk_ids=topk_ids)
             return
         slot = self._next
         self._next = (slot + 1) % self._SLOTS
@@ -602,25 +659,60 @@ class _FfnTimes:
             )
             start = torch.cuda.Event(enable_timing=True)
             start.record(stream)
-        self._open[stage] = (start, slot)
+        self._open[stage] = _FfnStage(start, slot)
 
     def close(self, stage: int, end: torch.cuda.Event, rows: int) -> None:
         """The stage's partial sums are staged (``end`` recorded after them)."""
         opened = self._open.pop(stage, None)
         if opened is not None:
-            self._pending.append((opened[0], end, opened[1], rows))
+            opened.end, opened.rows = end, rows
+            self._pending.append(opened)
+
+    def copy_ids(self, stream: torch.cuda.Stream, users: int = 1) -> _HostIds | None:
+        """AFD_NIXL_FFN_TIMES_COUNT_LATE: copy the ids of the stage closed
+        last to the host, for ``users`` counts (this one included); None when
+        it is not timed or was reported already."""
+        if self._blocks is None or not self._pending:
+            return None
+        stage = self._pending[-1]
+        if stage.topk_ids is None:
+            return None
+        stage.ids = self._blocks.copy(stage.topk_ids[: stage.rows], stream, users)
+        stage.topk_ids = None
+        return stage.ids
+
+    def _count(self, stage: _FfnStage) -> int:
+        if self._blocks is None:
+            return int(self._active[stage.slot])
+        if stage.ids is None:
+            # Done before ``copy_ids`` (a stage of next to no rows).
+            assert stage.topk_ids is not None
+            stage.ids = self._blocks.copy(
+                stage.topk_ids[: stage.rows], torch.cuda.current_stream()
+            )
+        # Copied right behind the stage's end, which has passed.
+        stage.ids.landed.synchronize()
+        active = stage.ids.count(self._first, self._end)
+        self._blocks.release(stage.ids)
+        return active
 
     def last(self) -> str:
         """``:<GPU ns>:<active experts>:<rows>`` of the latest stage measured
         since the last call (``:-1:0:0``: none)."""
         latest = None
-        while self._pending and self._pending[0][1].query():
+        while self._pending:
+            end = self._pending[0].end
+            assert end is not None
+            if not end.query():
+                break
+            if latest is not None and latest.ids is not None:
+                assert self._blocks is not None
+                self._blocks.release(latest.ids)
             latest = self._pending.popleft()
         if latest is None:
             return ":-1:0:0"
-        start, end, slot, rows = latest
-        gpu_ns = round(start.elapsed_time(end) * 1e6)
-        return f":{gpu_ns}:{int(self._active[slot])}:{rows}"
+        gpu_ns = round(latest.start.elapsed_time(latest.end) * 1e6)
+        return f":{gpu_ns}:{self._count(latest)}:{latest.rows}"
 
 
 # AFD_NIXL_SEND_THREAD=1: post the dispatch WRITEs (Attention) and the partial
@@ -1157,6 +1249,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         self._stagelog: _StageLog | None = None
         # [theseus plan22] FFN with the format rule two_slo: its stage times.
         self._ffn_times: _FfnTimes | None = None
+        # The ids of the late counts of both.
+        self._id_blocks = _HostIdBlocks(self.device)
         self._open_stages: dict[int, _OpenStage] = {}
         self._stage_layer: dict[int, int] = {}
         self._stage_host: dict[int, tuple[int, int]] = {}
@@ -1193,7 +1287,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             return
         super().init_afd_connector()
         if _STAGELOG_PATH:
-            self._stagelog = _StageLog(_STAGELOG_PATH, self.device)
+            self._stagelog = _StageLog(_STAGELOG_PATH, self.device, self._id_blocks)
         if self.is_ffn and (self._switch_settings or {}).get("rule") == "two_slo":
             if self.expert_placement_file is not None:
                 raise RuntimeError(
@@ -1204,7 +1298,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             counts = self.expert_counts or [self.num_local_experts] * self.ffn_size
             first = sum(counts[: self.world_rank])
             self._ffn_times = _FfnTimes(
-                self.device, first, first + counts[self.world_rank]
+                self.device,
+                first,
+                first + counts[self.world_rank],
+                self._id_blocks if _FFN_TIMES_COUNT_LATE else None,
             )
         spec = self.spec
         if spec.quantize_on_attention:
@@ -1352,7 +1449,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             "serial_writes=%s eager_notif=%s send_thread=%s send_unlocked=%s "
             "send_service=%s send_service_us=%d host_gather=%s pack_direct=%s "
             "wait_at_pack=%s graph_gather=%s attn_post_stay_us=%d "
-            "stagelog_count_late=%s",
+            "stagelog_count_late=%s ffn_times_count_late=%s",
             self.afd_config.role,
             self.world_rank,
             list(self._peer_agents),
@@ -1372,6 +1469,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             ATTN_GRAPH_GATHER,
             _ATTN_POST_STAY_US,
             _STAGELOG_COUNT_LATE,
+            _FFN_TIMES_COUNT_LATE,
         )
         for name, asked, active in (
             ("AFD_NIXL_SEND_UNLOCKED", _SEND_UNLOCKED_ASKED, _SEND_UNLOCKED),
@@ -2967,18 +3065,24 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         )
         self._service_writes()
         stage_open = self._open_stages.pop(slot, None) if stagelog is not None else None
+        waited = cpu = 0
         if stage_open is not None:
             assert stagelog is not None
             waited = stagelog.waited() - stage_open.waited_ns
             cpu = time.monotonic_ns() - stage_open.start_ns - waited
-            ids = None
-            if stage_open.topk_ids is not None:
-                ids = stagelog.copy_ids(
-                    stage_open.topk_ids[: plan.num_recv],
-                    torch.cuda.current_stream(self.device),
-                )
-                # The next gather into the slot's buffers waits for this copy.
-                self._slot_consumed[slot] = ids.landed
+        # The late counts share one copy of the stage's ids.
+        log_ids = None if stage_open is None else stage_open.topk_ids
+        stream = torch.cuda.current_stream(self.device)
+        ids = None
+        if times is not None:
+            ids = times.copy_ids(stream, users=1 if log_ids is None else 2)
+        if ids is None and log_ids is not None:
+            ids = self._id_blocks.copy(log_ids[: plan.num_recv], stream)
+        if ids is not None:
+            # The next gather into the slot's buffers waits for this copy.
+            self._slot_consumed[slot] = ids.landed
+        if stage_open is not None:
+            assert stagelog is not None
             stagelog.finish(
                 [
                     1,
@@ -2998,7 +3102,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                 stage_open.start,
                 [ready],
                 stage_open.active,
-                ids,
+                ids if log_ids is not None else None,
             )
 
     def flush_ffn_output(self) -> None:

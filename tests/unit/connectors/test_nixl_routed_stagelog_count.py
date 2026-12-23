@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""NIXL routed connector, AFD_NIXL_STAGELOG_COUNT_LATE: an FFN stage's active
-experts, counted on the host after its partial sums are handed over, equal the
-count on the compute stream before the stage, and the ids stay in place until
-they are copied."""
+"""NIXL routed connector, AFD_NIXL_STAGELOG_COUNT_LATE and
+AFD_NIXL_FFN_TIMES_COUNT_LATE: an FFN stage's active experts, counted on the
+host after its partial sums are handed over, equal the count on the compute
+stream before the stage, and the ids stay in place until they are copied."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ def test_the_late_count_equals_the_count_before_the_stage(tmp_path):
         end = torch.cuda.Event(enable_timing=True)
         end.record(stream)
         log.finish(_fields(2 * seq), early.start, [end], early.active)
-        host_ids = log.copy_ids(ids[:rows], stream)
+        host_ids = log._id_blocks.copy(ids[:rows], stream)
         log.finish(_fields(2 * seq + 1), early.start, [end], -1, host_ids)
     log.drain(wait=True)
     counts = {r[SEQ]: r[ACTIVE] for r in _records(tmp_path)}
@@ -94,11 +94,90 @@ def test_a_record_waits_for_its_ids_and_then_returns_their_block(tmp_path):
     log.finish(_fields(1), Event(), [Event()], -1, ids)
     log.finish(_fields(2), Event(), [Event()])
     # The ids have not landed: neither this record nor a later one is written.
-    assert _records(tmp_path) == [] and log._id_blocks == []
+    assert _records(tmp_path) == [] and log._id_blocks._free == []
     ids.landed.done = True
     log.drain()
     assert [(r[SEQ], r[ACTIVE]) for r in _records(tmp_path)] == [(1, 2), (2, -1)]
-    assert len(log._id_blocks) == 1 and log._id_blocks[0] is block
+    assert len(log._id_blocks._free) == 1 and log._id_blocks._free[0] is block
+
+
+def _run_times(times, shapes, events, order) -> list[str]:
+    """Open and close a stage per shape, its GPU done as ``order`` says: the
+    stages complete when stage ``i``'s notification is written; the strings
+    the notifications carry."""
+    out, ends = [], []
+    stream = torch.cuda.current_stream()
+    for i, (rows, padding) in enumerate(shapes):
+        times.open(0, _ids(rows, padding, seed=i).cuda(), NUM_EXPERTS, stream)
+        times._open[0].start = Event()
+        ends.append(Event(done=False))
+        times.close(0, ends[-1], rows)
+        for j in order[i]:
+            ends[j].done = True
+        out.append(times.last())
+        times.copy_ids(stream)
+    events.extend(ends)
+    return out
+
+
+@needs_cuda
+def test_the_attention_ranks_get_the_same_samples_with_the_late_count():
+    """_FfnTimes: the stage a notification carries, its active experts of the
+    rank's range and its rows do not depend on when they are counted."""
+    device = torch.device("cuda")
+    shapes = [(66, 0), (66, 190), (0, 8), (1, 7), (300, 0), (17, 0), (40, 24)]
+    # The stages done by each notification: none yet, the one before, itself
+    # (no rows: done at once), two at a time (only the later one is sent).
+    order = [[], [0], [1, 2], [], [], [3, 4], [5]]
+    blocks = nixl_routed._HostIdBlocks(device)
+    early, late = [], []
+    before = _run_times(nixl_routed._FfnTimes(device, 16, 32), shapes, early, order)
+    times = nixl_routed._FfnTimes(device, 16, 32, blocks)
+    torch.cuda.synchronize()
+    after = _run_times(times, shapes, late, order)
+    torch.cuda.synchronize()
+    assert [s.split(":")[3] for s in before] == [
+        "0",
+        "66",
+        "0",
+        "0",
+        "0",
+        "300",
+        "17",
+    ]
+    assert after == before
+    for i, (rows, padding) in enumerate(shapes):
+        ids = blocks.copy(
+            _ids(rows, padding, seed=i)[:rows].cuda(), torch.cuda.current_stream()
+        )
+        ids.landed.synchronize()
+        want = {int(e) for e in _ids(rows, padding, seed=i).flatten() if 16 <= e < 32}
+        assert ids.count(16, 32) == len(want)
+
+
+@needs_cuda
+def test_both_late_counts_share_one_copy(tmp_path):
+    device = torch.device("cuda")
+    stream = torch.cuda.current_stream()
+    blocks = nixl_routed._HostIdBlocks(device)
+    log = nixl_routed._StageLog(str(tmp_path / "stage"), device, blocks)
+    times = nixl_routed._FfnTimes(device, 0, 16, blocks)
+    ids = _ids(20, 4, seed=3).cuda()
+    times.open(0, ids, NUM_EXPERTS, stream)
+    end = torch.cuda.Event(enable_timing=True)
+    end.record(stream)
+    times.close(0, end, 20)
+    start = times._pending[-1].start
+    host_ids = times.copy_ids(stream, users=2)
+    assert host_ids is not None and times.copy_ids(stream) is None
+    log.finish(_fields(1), start, [end], -1, host_ids)
+    log.drain(wait=True)
+    assert blocks._free == []  # still to be counted for the Attention ranks
+    named = {int(i) for i in ids.flatten() if i >= 0}
+    assert _records(tmp_path)[0][ACTIVE] == len(named)
+    sample = times.last().split(":")
+    assert sample[2:] == [str(len({i for i in named if i < 16})), "20"]
+    assert len(blocks._free) == 1 and blocks._free[0] is host_ids.block
 
 
 @needs_cuda
@@ -119,8 +198,9 @@ def test_the_next_gather_waits_for_the_ids_copy(monkeypatch, tmp_path, late):
     connector._pending_combines = []
     connector._slot_consumed = {}
     connector._agreed = {}
+    connector._id_blocks = nixl_routed._HostIdBlocks(connector.device)
     connector._stagelog = log = nixl_routed._StageLog(
-        str(tmp_path / "stage"), connector.device
+        str(tmp_path / "stage"), connector.device, connector._id_blocks
     )
     monkeypatch.setattr(connector, "_flush_combines", lambda slot: None, raising=False)
     monkeypatch.setattr(connector, "_service_writes", lambda: None, raising=False)
