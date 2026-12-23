@@ -22,6 +22,13 @@ plan seq of the stage's dispatch or combine, -1 for other jobs):
   11 the job's CUDA event has completed (the GPU work it follows is done)
   12 the connector lock is held
   13 the job's post returned
+With AFD_NIXL_SEND_SERVICE, what the send thread did between its previous
+job and this one (written right after the job's 10; ns of
+``time.perf_counter_ns`` and ``time.thread_time_ns``):
+  14 a = passes over the WRITEs it posted, b = ns in the NIXL WRITE checks
+     (``check_xfer_state``, which run without the GIL)
+  15 a = wall ns of those passes, b = the thread's CPU ns in them (wall
+     minus the checks bounds the time the passes held the GIL)
 The routed NIXL connector's waits for the peers (a = stage, b = plan seq):
   20 / 21 Attention: the wait for a stage's partial sums begins / ends
   22 / 23 FFN: the wait for a stage's rows (their counts) begins / ends
@@ -62,6 +69,8 @@ SEND_TAKEN = 10
 SEND_GPU_DONE = 11
 SEND_LOCKED = 12
 SEND_POSTED = 13
+SEND_SERVICE = 14
+SEND_SERVICE_TIME = 15
 COMBINE_WAIT = 20
 COMBINE_WAITED = 21
 DISPATCH_WAIT = 22

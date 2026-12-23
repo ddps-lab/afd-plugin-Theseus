@@ -73,7 +73,8 @@ notification right after the WRITE is posted instead (see the setting).
 ``AFD_NIXL_SERIAL_WRITES=1`` makes the
 same loops post the WRITEs to one peer one at a time (see the setting).
 ``AFD_NIXL_SEND_THREAD=1`` posts the dispatch WRITEs (Attention) and the
-partial sums' WRITEs (FFN) from a send thread instead (see the setting).
+partial sums' WRITEs (FFN) from a send thread instead (see the setting);
+``AFD_NIXL_SEND_SERVICE=1`` has that thread check them as well.
 The NIXL agent runs NIXL's progress
 thread as well (NIXL's default), unless ``AFD_NIXL_PROGRESS_THREAD=0``: that
 thread polls the UCX worker with no pause and keeps a CPU busy even when
@@ -599,6 +600,32 @@ _SEND_UNLOCKED_ASKED = os.environ.get("AFD_NIXL_SEND_UNLOCKED", "0") == "1"
 _SEND_UNLOCKED = (
     _SEND_UNLOCKED_ASKED and _SEND_THREAD and _PROGRESS_THREAD and not _SERIAL_WRITES
 )
+# AFD_NIXL_SEND_SERVICE=1: the send thread checks the WRITEs it posted and
+# releases them once complete: right after each job, then every
+# AFD_NIXL_SEND_SERVICE_US (default 100) microseconds while any is in flight;
+# the host waits on the model thread leave them alone and only read the WRITE
+# bookkeeping. A NIXL check runs the UCX worker's progress loop on the
+# calling thread, under the worker's lock, even with NIXL's progress thread
+# on (that thread polls the worker with no pause and moves the WRITEs on by
+# itself): on the model thread the checks ran into the send thread's posts
+# on that lock, with the connector lock held. One exception: while the send
+# thread waits for a job's CUDA event, a slot wait (``_finish_writes``) takes
+# the slot's WRITEs back and checks them itself, so it never waits for GPU
+# work queued after them; otherwise a slot wait sees its WRITEs complete up
+# to one interval (or the rest of a post) late. Without AFD_NIXL_EAGER_NOTIF
+# a WRITE still in flight at its post sends its notification from a check,
+# so up to one interval later than from the model thread's polling. Takes
+# effect only with AFD_NIXL_SEND_THREAD=1,
+# the progress thread (the checks run without the connector lock, like
+# AFD_NIXL_SEND_UNLOCKED's posts) and without AFD_NIXL_SERIAL_WRITES (its
+# queue is driven by the checks); otherwise ignored with a warning. Unset or
+# 0: the host waits check every WRITE (the behaviour before this setting).
+_SEND_SERVICE_ASKED = os.environ.get("AFD_NIXL_SEND_SERVICE", "0") == "1"
+_SEND_SERVICE = (
+    _SEND_SERVICE_ASKED and _SEND_THREAD and _PROGRESS_THREAD and not _SERIAL_WRITES
+)
+_SEND_SERVICE_US = int(os.environ.get("AFD_NIXL_SEND_SERVICE_US", "100"))
+_SEND_SERVICE_S = _SEND_SERVICE_US * 1e-6
 # AFD_NIXL_HOST_GATHER=0: the FFN copies every Attention rank's share of every
 # receive region to the GPU with a copy of its own (the behaviour before this
 # setting: regions x Attention ranks copies per stage). Unset or 1: when the
@@ -664,6 +691,9 @@ XFER_QUEUED = "QUEUED"
 # AFD_HOSTLOG: what the polling loop of one peer wait did (hostlog kinds
 # 24-26), summed over the wait in a list indexed by these.
 _ACC_PASSES, _ACC_SERVICE, _ACC_LOCK, _ACC_CHECK, _ACC_NOTIFS, _ACC_LAST = range(6)
+# AFD_HOSTLOG with AFD_NIXL_SEND_SERVICE: what the send thread's checks did
+# between two jobs (hostlog kinds 14-15), summed in a list indexed by these.
+_SVC_PASSES, _SVC_CHECK, _SVC_WALL, _SVC_CPU, _SVC_FIELDS = range(5)
 
 
 def _agent_name(world_rank: int) -> str:
@@ -755,13 +785,27 @@ class _HostStaging:
 
 class _SendThread:
     """``AFD_NIXL_SEND_THREAD``: posts the WRITEs handed over by
-    ``NixlRoutedAFDConnector._hand_over`` in the order they came."""
+    ``NixlRoutedAFDConnector._hand_over`` in the order they came.
+
+    ``AFD_NIXL_SEND_SERVICE``: also checks the WRITEs it posted until they
+    complete, right after each job and every ``_SEND_SERVICE_S`` while it
+    waits for the next. ``owned`` maps their handles to their slots;
+    ``checking`` is set while the thread checks them without the connector
+    lock. Both change only under that lock, so a slot wait can take WRITEs
+    back (``take_back``) while they are not being checked; it does so only
+    while the thread waits for a job's CUDA event (``waiting_gpu``), the one
+    wait whose length the host does not bound."""
 
     def __init__(self, connector: NixlRoutedAFDConnector) -> None:
         self.connector = connector
         self.jobs: queue.SimpleQueue[
             tuple[int, torch.cuda.Event | None, Callable[[], None], int]
         ] = queue.SimpleQueue()
+        self.owned: dict[int, int] = {}
+        self.checking = False
+        self.waiting_gpu = False
+        # AFD_HOSTLOG: what the checks did since the previous job (_SVC_*).
+        self._service_acc = [0] * _SVC_FIELDS
         self.thread = threading.Thread(
             target=self._run,
             name=f"afd-nixl-send-{connector.world_rank}",
@@ -769,19 +813,111 @@ class _SendThread:
         )
         self.thread.start()
 
+    def take_back(self, slot: int | None) -> None:
+        """Leave the owned WRITEs of ``slot`` (of every slot when None) to
+        the host waits' checks while the thread waits for a job's CUDA event
+        and is not checking them. Call with the connector lock held."""
+        if self.checking or not self.waiting_gpu:
+            return
+        for handle, owner in list(self.owned.items()):
+            if slot is None or owner == slot:
+                del self.owned[handle]
+
+    def _next_job(
+        self,
+    ) -> tuple[int, torch.cuda.Event | None, Callable[[], None], int]:
+        """The next job, checking the owned WRITEs first and then every
+        ``_SEND_SERVICE_S`` while any is in flight."""
+        while True:
+            if self.owned:
+                self._service()
+            if not self.owned:
+                return self.jobs.get()
+            try:
+                return self.jobs.get(timeout=_SEND_SERVICE_S)
+            except queue.Empty:
+                pass
+
+    def _service(self) -> None:
+        """Check every owned WRITE once and release the completed ones from
+        their slots. The checks run without the connector lock: with its
+        progress thread the agent may be called from both threads at once."""
+        connector = self.connector
+        agent = connector.agent
+        assert agent is not None
+        with connector._lock:
+            if not self.owned:
+                return
+            self.checking = True
+            owned = list(self.owned.items())
+        log = bool(hostlog.HOSTLOG_PATH)
+        start = time.perf_counter_ns() if log else 0
+        cpu = time.thread_time_ns() if log else 0
+        checks = 0
+        done: list[tuple[int, int]] = []
+        failed: list[int] = []
+        try:
+            for handle, slot in owned:
+                checked = time.perf_counter_ns() if log else 0
+                state = agent.check_xfer_state(handle)
+                if log:
+                    checks += time.perf_counter_ns() - checked
+                if state == XFER_DONE:
+                    done.append((handle, slot))
+                elif state != XFER_IN_FLIGHT:
+                    failed.append(handle)
+                    raise RuntimeError(f"NIXL WRITE ended in state {state}")
+        except BaseException as e:  # noqa: BLE001 - re-raised by the waits
+            connector._send_error = e
+        finally:
+            with connector._lock:
+                for handle, slot in done:
+                    del self.owned[handle]
+                    agent.release_xfer_handle(handle)
+                    handles = connector._writes[slot]
+                    handles.remove(handle)
+                    if not handles:
+                        del connector._writes[slot]
+                    _mark(f"afd_nixl.write_done[{slot}]")
+                # A failed WRITE stays in its slot: the waits raise the error.
+                for handle in failed:
+                    del self.owned[handle]
+                self.checking = False
+        if log:
+            acc = self._service_acc
+            acc[_SVC_PASSES] += 1
+            acc[_SVC_CHECK] += checks
+            acc[_SVC_WALL] += time.perf_counter_ns() - start
+            acc[_SVC_CPU] += time.thread_time_ns() - cpu
+
     def _run(self) -> None:
         connector = self.connector
         if connector.device.type == "cuda":
             torch.cuda.set_device(connector.device)
         log = bool(hostlog.HOSTLOG_PATH)
         while True:
-            slot, event, post, seq = self.jobs.get()
+            slot, event, post, seq = (
+                self._next_job() if _SEND_SERVICE else self.jobs.get()
+            )
             if log:
                 hostlog.note(hostlog.SEND_TAKEN, slot, seq)
+                if _SEND_SERVICE:
+                    acc = self._service_acc
+                    hostlog.note(
+                        hostlog.SEND_SERVICE, acc[_SVC_PASSES], acc[_SVC_CHECK]
+                    )
+                    hostlog.note(
+                        hostlog.SEND_SERVICE_TIME, acc[_SVC_WALL], acc[_SVC_CPU]
+                    )
+                    acc[:] = [0] * _SVC_FIELDS
             try:
                 if event is not None:
                     with _profile_range(f"afd_nixl.send_wait[{slot}]"):
-                        event.synchronize()
+                        self.waiting_gpu = True
+                        try:
+                            event.synchronize()
+                        finally:
+                            self.waiting_gpu = False
                 if log:
                     hostlog.note(hostlog.SEND_GPU_DONE, slot, seq)
                 with (
@@ -1146,7 +1282,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             "NIXL routed AFD connector ready: role=%s world_rank=%d peers=%s "
             "region_rows=%d slots=%d backend=%s progress_thread=%s "
             "serial_writes=%s eager_notif=%s send_thread=%s send_unlocked=%s "
-            "host_gather=%s pack_direct=%s wait_at_pack=%s graph_gather=%s",
+            "send_service=%s send_service_us=%d host_gather=%s pack_direct=%s "
+            "wait_at_pack=%s graph_gather=%s",
             self.afd_config.role,
             self.world_rank,
             list(self._peer_agents),
@@ -1158,20 +1295,27 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             _EAGER_NOTIF,
             _SEND_THREAD,
             _SEND_UNLOCKED,
+            _SEND_SERVICE,
+            _SEND_SERVICE_US,
             _HOST_GATHER,
             _PACK_DIRECT,
             _WAIT_AT_PACK,
             ATTN_GRAPH_GATHER,
         )
-        if _SEND_UNLOCKED_ASKED and not _SEND_UNLOCKED:
-            logger.warning(
-                "AFD_NIXL_SEND_UNLOCKED=1 ignored: it needs AFD_NIXL_SEND_THREAD=1, "
-                "the NIXL progress thread and AFD_NIXL_SERIAL_WRITES=0 (send_thread=%s "
-                "progress_thread=%s serial_writes=%s)",
-                _SEND_THREAD,
-                _PROGRESS_THREAD,
-                _SERIAL_WRITES,
-            )
+        for name, asked, active in (
+            ("AFD_NIXL_SEND_UNLOCKED", _SEND_UNLOCKED_ASKED, _SEND_UNLOCKED),
+            ("AFD_NIXL_SEND_SERVICE", _SEND_SERVICE_ASKED, _SEND_SERVICE),
+        ):
+            if asked and not active:
+                logger.warning(
+                    "%s=1 ignored: it needs AFD_NIXL_SEND_THREAD=1, the NIXL "
+                    "progress thread and AFD_NIXL_SERIAL_WRITES=0 (send_thread=%s "
+                    "progress_thread=%s serial_writes=%s)",
+                    name,
+                    _SEND_THREAD,
+                    _PROGRESS_THREAD,
+                    _SERIAL_WRITES,
+                )
         if _DEBUG:
             # kill -USR1 <pid>: every thread's stack, the process keeps running.
             faulthandler.register(signal.SIGUSR1, all_threads=True)
@@ -1340,6 +1484,11 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             raise RuntimeError(f"NIXL WRITE to world rank {write.peer} failed to post")
         with self._post_lock():
             self._writes.setdefault(write.slot, []).append(handle)
+            # AFD_NIXL_SEND_SERVICE: the send thread checks what it posts.
+            if _SEND_SERVICE:
+                sender = self._sender
+                if sender is not None and threading.get_ident() == sender.thread.ident:
+                    sender.owned[handle] = write.slot
         # A WRITE that completed at the post has sent its notification already
         # (NIXL sends it there; AFD_NIXL_EAGER_NOTIF: just above), so it holds
         # nothing back.
@@ -1398,10 +1547,12 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         while self._pending_combines and self._pending_combines[0].ready.query():
             self._post_combine(self._pending_combines.pop(0))
         done: list[Any] = []
+        # AFD_NIXL_SEND_SERVICE: the send thread checks the WRITEs it owns.
+        owned = self._sender.owned if _SEND_SERVICE and self._sender is not None else {}
         for slot, handles in list(self._writes.items()):
             remaining: list[Any] = []
             for handle in handles:
-                if isinstance(handle, QueuedWrite):
+                if isinstance(handle, QueuedWrite) or handle in owned:
                     remaining.append(handle)
                     continue
                 if acc is None:
@@ -1468,18 +1619,24 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                         "%s done after %.1f s", what, time.monotonic() - start
                     )
                 return
-            if self._sending:
-                # Let a send thread job take the GIL (see the setting).
+            sender = self._sender if _SEND_SERVICE else None
+            if self._sending or (sender is not None and sender.owned):
+                # Let a send thread job (or its checks) take the GIL (see the
+                # settings).
                 time.sleep(0)
             if _DEBUG and time.monotonic() > report:
                 report += _DEBUG_WAIT_S
                 agent = self.agent
+                owned = sender.owned if sender is not None else {}
                 with self._lock:
                     writes = (
                         {
                             slot: [
                                 XFER_QUEUED
                                 if isinstance(h, QueuedWrite)
+                                # The send thread may be checking it right now.
+                                else "SENDER"
+                                if h in owned
                                 else agent.check_xfer_state(h)
                                 for h in hs
                             ]
@@ -1516,6 +1673,10 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
 
         def done() -> bool:
             with self._lock:
+                if _SEND_SERVICE and self._sender is not None:
+                    # Check them here instead of waiting for the send thread,
+                    # which may be waiting for a later job's CUDA event.
+                    self._sender.take_back(slot)
                 if slot is None:
                     return not self._writes and not self._sending
                 return slot not in self._writes and slot not in self._sending
