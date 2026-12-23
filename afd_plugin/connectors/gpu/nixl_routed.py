@@ -1623,7 +1623,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         for slot, handles in list(self._writes.items()):
             remaining: list[Any] = []
             for handle in handles:
-                if isinstance(handle, QueuedWrite) or handle in owned:
+                if isinstance(handle, QueuedWrite) or (owned and handle in owned):
                     remaining.append(handle)
                     continue
                 if acc is None:
