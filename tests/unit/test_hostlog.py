@@ -62,6 +62,7 @@ _ON = textwrap.dedent(
     wrapper = object.__new__(AFDUBatchWrapper)
     runner = object.__new__(amr.AFDAttentionModelRunner)
     runner.prof = None
+    runner._cpu_pin = None
     amr.step_afd_gpu_profiler = lambda prof: None
 
     class Out:
