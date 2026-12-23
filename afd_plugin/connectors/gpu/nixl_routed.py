@@ -1351,7 +1351,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             "region_rows=%d slots=%d backend=%s progress_thread=%s "
             "serial_writes=%s eager_notif=%s send_thread=%s send_unlocked=%s "
             "send_service=%s send_service_us=%d host_gather=%s pack_direct=%s "
-            "wait_at_pack=%s graph_gather=%s attn_post_stay_us=%d",
+            "wait_at_pack=%s graph_gather=%s attn_post_stay_us=%d "
+            "stagelog_count_late=%s",
             self.afd_config.role,
             self.world_rank,
             list(self._peer_agents),
@@ -1370,6 +1371,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             _WAIT_AT_PACK,
             ATTN_GRAPH_GATHER,
             _ATTN_POST_STAY_US,
+            _STAGELOG_COUNT_LATE,
         )
         for name, asked, active in (
             ("AFD_NIXL_SEND_UNLOCKED", _SEND_UNLOCKED_ASKED, _SEND_UNLOCKED),

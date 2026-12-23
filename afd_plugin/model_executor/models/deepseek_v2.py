@@ -1356,13 +1356,15 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
             "layers, pre/post-attention pieces of %d layers, rows padded to "
             "multiples of %d; decode attention in the graphs "
             "(AFD_ATTN_GRAPH_FULL) %s; eager attention with one KV split "
-            "(AFD_ATTN_FORCE_SPLITS) %s; replays checked against the eager "
-            "path (AFD_ATTN_GRAPH_FULL_VERIFY) %s",
+            "(AFD_ATTN_FORCE_SPLITS) %s; the inputs a step's layers share copied "
+            "once (AFD_ATTN_GRAPH_STEP_INPUTS) %s; replays checked against the "
+            "eager path (AFD_ATTN_GRAPH_FULL_VERIFY) %s",
             num_shared,
             num_layer,
             GRAPH_ROW_STEP,
             "on" if full_graphs is not None else "off",
             "on" if ATTN_FORCE_SPLITS else "off",
+            "on" if full_graphs is not None and ATTN_GRAPH_STEP_INPUTS else "off",
             "on" if verify else "off",
         )
 
