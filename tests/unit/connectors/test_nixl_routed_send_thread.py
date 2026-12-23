@@ -283,6 +283,33 @@ def test_send_service_hostlog(monkeypatch):
     assert times[1][1] >= service[1][2] > 0
 
 
+def test_every_write_is_logged_with_its_peer(monkeypatch):
+    """AFD_HOSTLOG: one record per WRITE (kind 16) between the job's 11 and
+    13, with the peer and the time of the NIXL post."""
+    records: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(nixl_routed.hostlog, "HOSTLOG_PATH", "unused")
+    monkeypatch.setattr(
+        nixl_routed.hostlog, "note", lambda kind, a=0, b=0: records.append((kind, a, b))
+    )
+    connector = _service_connector(monkeypatch, PostingAgent(checks_to_done=1))
+    post = _post_write(connector, 0)
+
+    def twice() -> None:
+        post()
+        post()
+
+    connector._hand_over(0, twice, seq=7)
+    connector._finish_writes(0)
+    _until(lambda: records and records[-1][0] == nixl_routed.hostlog.SEND_POSTED, "13")
+    kinds = [kind for kind, _, _ in records]
+    writes = [r for r in records if r[0] == nixl_routed.hostlog.WRITE_POSTED]
+    assert len(writes) == 2
+    assert all(peer == 1 and post_ns > 0 for _, peer, post_ns in writes)
+    first = kinds.index(nixl_routed.hostlog.WRITE_POSTED)
+    assert kinds.index(nixl_routed.hostlog.SEND_GPU_DONE) < first
+    assert kinds[-1] == nixl_routed.hostlog.SEND_POSTED
+
+
 class OrderAgent(PostingAgent):
     """Records its transfers in ``events``."""
 

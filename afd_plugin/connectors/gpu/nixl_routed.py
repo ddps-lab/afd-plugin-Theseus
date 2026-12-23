@@ -1646,9 +1646,14 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         )
         if _ATTN_POST_STAY_S and not self.is_ffn:
             time.sleep(_ATTN_POST_STAY_S)
+        log = bool(hostlog.HOSTLOG_PATH)
+        start = time.perf_counter_ns() if log else 0
         state = self.agent.transfer(handle)
+        post_ns = time.perf_counter_ns() - start if log else 0
         if _EAGER_NOTIF and state != XFER_FAILED:
             self.agent.send_notif(self._peer_agents[write.peer], write.notif)
+        if log:
+            hostlog.note(hostlog.WRITE_POSTED, write.peer, post_ns)
         notif = write.notif.decode()
         _mark(f"afd_nixl.write_post[{write.slot}:{notif}:{write.peer}]")
         if state == XFER_FAILED:

@@ -29,6 +29,10 @@ job and this one (written right after the job's 10; ns of
      (``check_xfer_state``, which run without the GIL)
   15 a = wall ns of those passes, b = the thread's CPU ns in them (wall
      minus the checks bounds the time the passes held the GIL)
+Every WRITE, by the thread that posts it (inside its job's 12 .. 13 for the
+send thread):
+  16 the WRITE is posted, its notification sent (a = the peer's world rank,
+     b = ns in the NIXL post, ``transfer``)
 The routed NIXL connector's waits for the peers (a = stage, b = plan seq):
   20 / 21 Attention: the wait for a stage's partial sums begins / ends
   22 / 23 FFN: the wait for a stage's rows (their counts) begins / ends
@@ -71,6 +75,7 @@ SEND_LOCKED = 12
 SEND_POSTED = 13
 SEND_SERVICE = 14
 SEND_SERVICE_TIME = 15
+WRITE_POSTED = 16
 COMBINE_WAIT = 20
 COMBINE_WAITED = 21
 DISPATCH_WAIT = 22
