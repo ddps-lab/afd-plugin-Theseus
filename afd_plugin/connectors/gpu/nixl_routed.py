@@ -626,6 +626,17 @@ _SEND_SERVICE = (
 )
 _SEND_SERVICE_US = int(os.environ.get("AFD_NIXL_SEND_SERVICE_US", "100"))
 _SEND_SERVICE_S = _SEND_SERVICE_US * 1e-6
+# AFD_NIXL_ATTN_POST_STAY_US (tests on one machine): an Attention rank stays
+# this many microseconds before each dispatch WRITE's NIXL transfer, on the
+# thread that posts it and holding what that post holds (the connector lock
+# unless AFD_NIXL_SEND_UNLOCKED is in effect), so a stage's post lasts as long
+# as on nodes where it takes longer than here (a slower link or CPU). The rows
+# of each FFN rank land after its stay and the post ends with the last of
+# them. The stay sleeps: the GIL is free, as in NIXL's post, and neither the
+# agent's lock nor the UCX worker's is held, so it stands in for the connector
+# lock's share of a long post only. Unset or 0: no stay.
+_ATTN_POST_STAY_US = int(os.environ.get("AFD_NIXL_ATTN_POST_STAY_US", "0"))
+_ATTN_POST_STAY_S = _ATTN_POST_STAY_US * 1e-6
 # AFD_NIXL_HOST_GATHER=0: the FFN copies every Attention rank's share of every
 # receive region to the GPU with a copy of its own (the behaviour before this
 # setting: regions x Attention ranks copies per stage). Unset or 1: when the
@@ -1283,7 +1294,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             "region_rows=%d slots=%d backend=%s progress_thread=%s "
             "serial_writes=%s eager_notif=%s send_thread=%s send_unlocked=%s "
             "send_service=%s send_service_us=%d host_gather=%s pack_direct=%s "
-            "wait_at_pack=%s graph_gather=%s",
+            "wait_at_pack=%s graph_gather=%s attn_post_stay_us=%d",
             self.afd_config.role,
             self.world_rank,
             list(self._peer_agents),
@@ -1301,6 +1312,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             _PACK_DIRECT,
             _WAIT_AT_PACK,
             ATTN_GRAPH_GATHER,
+            _ATTN_POST_STAY_US,
         )
         for name, asked, active in (
             ("AFD_NIXL_SEND_UNLOCKED", _SEND_UNLOCKED_ASKED, _SEND_UNLOCKED),
@@ -1475,6 +1487,8 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             self._peer_agents[write.peer],
             b"" if _EAGER_NOTIF else write.notif,
         )
+        if _ATTN_POST_STAY_S and not self.is_ffn:
+            time.sleep(_ATTN_POST_STAY_S)
         state = self.agent.transfer(handle)
         if _EAGER_NOTIF and state != XFER_FAILED:
             self.agent.send_notif(self._peer_agents[write.peer], write.notif)

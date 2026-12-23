@@ -4,7 +4,9 @@
 send thread are covered by the slot waits, its errors surface in the waits,
 and the polling loops let it take the GIL. AFD_NIXL_SEND_SERVICE: the send
 thread checks and releases what it posted, the host waits leave those WRITEs
-alone, and a slot wait takes them back while the thread waits for the GPU."""
+alone, and a slot wait takes them back while the thread waits for the GPU.
+AFD_NIXL_ATTN_POST_STAY_US: an Attention rank's WRITE reaches NIXL's transfer
+after the stay, which holds what the post holds."""
 
 from __future__ import annotations
 
@@ -279,3 +281,63 @@ def test_send_service_hostlog(monkeypatch):
     assert service[0][1:] == (0, 0) and times[0][1:] == (0, 0)
     assert service[1][1] == 3 and service[1][2] > 0
     assert times[1][1] >= service[1][2] > 0
+
+
+class OrderAgent(PostingAgent):
+    """Records its transfers in ``events``."""
+
+    def __init__(self, events: list[object]) -> None:
+        super().__init__(checks_to_done=1)
+        self.events = events
+
+    def transfer(self, handle):
+        self.events.append("transfer")
+        return super().transfer(handle)
+
+
+def _held_elsewhere(lock) -> bool:
+    """Whether a thread other than a new one holds ``lock``."""
+    got: list[bool] = []
+
+    def attempt() -> None:
+        got.append(lock.acquire(blocking=False))
+        if got[0]:
+            lock.release()
+
+    probe = threading.Thread(target=attempt)
+    probe.start()
+    probe.join()
+    return not got[0]
+
+
+@pytest.mark.parametrize(
+    ("is_ffn", "unlocked", "expected"),
+    [
+        (False, False, [("stay", True), "transfer"]),
+        (False, True, [("stay", False), "transfer"]),
+        (True, False, ["transfer"]),
+    ],
+)
+def test_attn_post_stay(monkeypatch, is_ffn, unlocked, expected):
+    """AFD_NIXL_ATTN_POST_STAY_US: an Attention rank's WRITE reaches NIXL's
+    transfer after the stay, which holds the connector lock unless
+    AFD_NIXL_SEND_UNLOCKED is in effect; an FFN rank's WRITE does not stay."""
+    stay = 0.003
+    events: list[object] = []
+    connector = _connector(monkeypatch)
+    monkeypatch.setattr(nixl_routed, "_SEND_UNLOCKED", unlocked)
+    monkeypatch.setattr(nixl_routed, "_ATTN_POST_STAY_S", stay)
+    connector.agent = OrderAgent(events)
+    connector._peer_agents = {1: "peer-1"}
+    connector.is_ffn = is_ffn
+    sleep = time.sleep
+
+    def watched(seconds: float) -> None:
+        if seconds == stay:
+            events.append(("stay", _held_elsewhere(connector._lock)))
+        sleep(seconds)
+
+    monkeypatch.setattr(nixl_routed.time, "sleep", watched)
+    connector._hand_over(0, _post_write(connector, 0))
+    _until(lambda: not connector._sending, "post")
+    assert events == expected
