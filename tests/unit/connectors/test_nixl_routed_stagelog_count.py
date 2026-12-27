@@ -130,7 +130,8 @@ def test_the_attention_ranks_get_the_same_samples_with_the_late_count():
     # (no rows: done at once), two at a time (only the later one is sent).
     order = [[], [0], [1, 2], [], [], [3, 4], [5]]
     blocks = nixl_routed._HostIdBlocks(device)
-    early, late = [], []
+    early: list = []
+    late: list = []
     before = _run_times(nixl_routed._FfnTimes(device, 16, 32), shapes, early, order)
     times = nixl_routed._FfnTimes(device, 16, 32, blocks)
     torch.cuda.synchronize()

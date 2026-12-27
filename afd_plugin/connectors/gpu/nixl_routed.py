@@ -1120,12 +1120,11 @@ class _SendThread:
                             self.waiting_gpu = False
                 if log:
                     hostlog.note(hostlog.SEND_GPU_DONE, slot, seq)
-                with (
-                    _profile_range(f"afd_nixl.send_post[{slot}]"),
-                    # AFD_NIXL_SEND_UNLOCKED: the post takes it around its
-                    # bookkeeping only.
-                    contextlib.nullcontext() if _SEND_UNLOCKED else connector._lock,
-                ):
+                lock: contextlib.AbstractContextManager[Any] = connector._lock
+                if _SEND_UNLOCKED:
+                    # The post takes it around its bookkeeping only.
+                    lock = contextlib.nullcontext()
+                with _profile_range(f"afd_nixl.send_post[{slot}]"), lock:
                     if log:
                         hostlog.note(hostlog.SEND_LOCKED, slot, seq)
                     post()
@@ -1724,7 +1723,9 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
         the send thread posts without holding it (AFD_NIXL_SEND_UNLOCKED; a
         caller on the model thread holds it already and takes it again, the
         lock being reentrant), else nothing, the caller holding it."""
-        return self._lock if _SEND_UNLOCKED else contextlib.nullcontext()
+        if _SEND_UNLOCKED:
+            return self._lock
+        return contextlib.nullcontext()
 
     def _start_queued_writes(self, done: list[Any]) -> None:
         """``AFD_NIXL_SERIAL_WRITES``: the WRITEs of ``done`` have completed;

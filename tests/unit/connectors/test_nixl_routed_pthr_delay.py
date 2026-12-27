@@ -62,7 +62,7 @@ def test_an_idle_progress_thread_sleeps_and_wakes_up(monkeypatch):
     for i in range(20):
         tx.send_notif("pthr-rx", b"%d" % i)
         deadline = time.monotonic() + 5
-        got = {}
+        got: dict[str, list[bytes]] = {}
         while not got and time.monotonic() < deadline:
             got = rx.get_new_notifs()
         assert got == {"pthr-tx": [b"%d" % i]}
