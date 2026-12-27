@@ -80,6 +80,8 @@ thread as well (NIXL's default), unless ``AFD_NIXL_PROGRESS_THREAD=0``: that
 thread polls the UCX worker with no pause and keeps a CPU busy even when
 idle, which on a node with two physical cores slows the main thread's host
 work; the polling loops above move the transfers on without it.
+``AFD_NIXL_PTHR_DELAY_US`` keeps the thread but lets it sleep until the worker
+has something to do (see the setting).
 
 Host staging: the NIXL buffers are pinned host memory, and the connector
 itself moves the rows between them and the GPU, with asynchronous copies on
@@ -130,6 +132,7 @@ import os
 import queue
 import signal
 import struct
+import sys
 import threading
 import time
 from collections import deque
@@ -252,6 +255,22 @@ _DEBUG_WAIT_S = 5.0
 # which keeps the UCX worker thread-safe for the micro-batch threads that
 # call it in turn. Unset or 1: NIXL's default, with the thread.
 _PROGRESS_THREAD = os.environ.get("AFD_NIXL_PROGRESS_THREAD", "1") != "0"
+# AFD_NIXL_PTHR_DELAY_US=<us>: NIXL's pthrDelay for that progress thread
+# (nixl_agent always sets it to 0). Between two rounds of progress the thread
+# waits in poll() on the UCX worker's event fd for at most this long: with 0
+# it never waits and keeps a CPU busy even when idle; with a delay it sleeps
+# until the worker has an event (a peer's rows or notification arrived, a
+# socket can be written again) and costs CPU only for those. NIXL 1.3 rounds
+# the delay up to whole milliseconds, so 1 to 1000 are the same setting, and
+# the delay bounds how late an event the fd did not signal is seen, not how
+# late every event is. What it adds is the wake-up of a sleeping thread on
+# each event. Ignored with a warning without the progress thread. Unset or 0:
+# no wait (the behaviour before this setting). The KV connector's agent has
+# its own setting, VLLM_NIXL_PTHR_DELAY_US.
+_PTHR_DELAY_ASKED_US = int(os.environ.get("AFD_NIXL_PTHR_DELAY_US") or 0)
+if _PTHR_DELAY_ASKED_US < 0:
+    raise ValueError(f"AFD_NIXL_PTHR_DELAY_US must be >= 0, got {_PTHR_DELAY_ASKED_US}")
+_PTHR_DELAY_US = _PTHR_DELAY_ASKED_US if _PROGRESS_THREAD else 0
 # AFD_NIXL_SERIAL_WRITES=1: keep at most one WRITE in flight per peer. NIXL
 # sends the notification of a WRITE only after a flush of the endpoint that
 # follows its rows, so with several WRITEs to one peer in flight the
@@ -860,6 +879,27 @@ def _agent_name(world_rank: int) -> str:
     return f"afd-routed-{world_rank}"
 
 
+def _make_agent(name: str, config: Any) -> Any:
+    """The NIXL agent, with ``AFD_NIXL_PTHR_DELAY_US`` as its progress
+    thread's delay. ``nixl_agent`` takes no delay (it sets ``pthrDelay`` to 0
+    just before it creates the agent), so the bindings' constructor is wrapped
+    for this one call."""
+    if not _PTHR_DELAY_US:
+        return nixl_agent(name, config)
+    bind = sys.modules[nixl_agent.__module__].nixlBind
+    make = bind.nixlAgent
+
+    def with_delay(agent_name: str, agent_config: Any) -> Any:
+        agent_config.pthrDelay = _PTHR_DELAY_US
+        return make(agent_name, agent_config)
+
+    bind.nixlAgent = with_delay
+    try:
+        return nixl_agent(name, config)
+    finally:
+        bind.nixlAgent = make
+
+
 def _profiling() -> bool:
     """Whether a profiler is recording. A ``record_function`` range costs
     several microseconds of host time even when none is, so the ranges of
@@ -1402,7 +1442,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
                     [self._host_staging(shares[0], peers, pin) for shares in regions]
                     for regions in self._recv_shares
                 ]
-        self.agent = nixl_agent(
+        self.agent = _make_agent(
             _agent_name(self.world_rank),
             nixl_agent_config(
                 backends=[NIXL_BACKEND],
@@ -1449,7 +1489,7 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             "serial_writes=%s eager_notif=%s send_thread=%s send_unlocked=%s "
             "send_service=%s send_service_us=%d host_gather=%s pack_direct=%s "
             "wait_at_pack=%s graph_gather=%s attn_post_stay_us=%d "
-            "stagelog_count_late=%s ffn_times_count_late=%s",
+            "stagelog_count_late=%s ffn_times_count_late=%s pthr_delay_us=%d",
             self.afd_config.role,
             self.world_rank,
             list(self._peer_agents),
@@ -1470,7 +1510,14 @@ class NixlRoutedAFDConnector(P2pNcclRoutedAFDConnector):
             _ATTN_POST_STAY_US,
             _STAGELOG_COUNT_LATE,
             _FFN_TIMES_COUNT_LATE,
+            _PTHR_DELAY_US,
         )
+        if _PTHR_DELAY_ASKED_US and not _PROGRESS_THREAD:
+            logger.warning(
+                "AFD_NIXL_PTHR_DELAY_US=%d ignored: the NIXL agent runs without "
+                "its progress thread (AFD_NIXL_PROGRESS_THREAD=0)",
+                _PTHR_DELAY_ASKED_US,
+            )
         for name, asked, active in (
             ("AFD_NIXL_SEND_UNLOCKED", _SEND_UNLOCKED_ASKED, _SEND_UNLOCKED),
             ("AFD_NIXL_SEND_SERVICE", _SEND_SERVICE_ASKED, _SEND_SERVICE),
