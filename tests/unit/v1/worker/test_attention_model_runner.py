@@ -715,6 +715,7 @@ def test_attention_runner_inherits_native_dummy_run_microbatching():
 def test_attention_runner_steps_gpu_profiler(monkeypatch):
     runner = object.__new__(AFDAttentionModelRunner)
     runner.prof = _StepProfiler()
+    runner._cpu_pin = None
 
     def execute_model(_self, *args, **kwargs):
         return args, kwargs
@@ -734,6 +735,7 @@ def test_attention_runner_steps_gpu_profiler(monkeypatch):
 def test_attention_runner_preserves_native_shutdown(monkeypatch):
     runner = object.__new__(AFDAttentionModelRunner)
     runner.prof = _StepProfiler()
+    runner._cpu_pin = None
     runner.connector = _RecordingConnector()
     native_shutdowns = []
     monkeypatch.setattr(

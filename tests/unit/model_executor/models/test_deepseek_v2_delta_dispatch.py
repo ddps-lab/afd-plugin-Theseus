@@ -488,6 +488,106 @@ def test_off_mode_keeps_native_modules(cpu_config, context):
     assert run["sent"] == []
 
 
+class _ReplayGraphs:
+    """``SegmentGraphs`` on CPU: the first call of a key stands for the
+    capture (the piece runs on other inputs, its Python side effects
+    included), every call then for a replay (the piece's tensors only: the
+    norm's record of h' does not run)."""
+
+    def __init__(self, norms: list[nn.Module]) -> None:
+        self._norms = norms
+        self._seen: set[tuple[int, int, int]] = set()
+
+    def run(self, layer_idx, slot, fn, inputs):
+        key = (layer_idx, slot, int(inputs[0].shape[0]))
+        if key not in self._seen:
+            self._seen.add(key)
+            fn(*[torch.full_like(x, 0.25) for x in inputs])
+        records = [norm.record for norm in self._norms]
+        for norm in self._norms:
+            norm.record = lambda residual: None
+        try:
+            return tuple(fn(*inputs))
+        finally:
+            for norm, record in zip(self._norms, records, strict=True):
+                norm.record = record
+
+
+def _graphed_layer(layer: nn.Module, graphs: _ReplayGraphs) -> SimpleNamespace:
+    """The parts of AFDDeepseekV2DecoderLayer its graphed forward uses, around
+    the delta-wired ``layer`` (stand-in projections, rope and attention)."""
+    kv = HIDDEN // 4
+    attn = SimpleNamespace(
+        q_size=HIDDEN,
+        kv_size=kv,
+        qkv_proj=lambda x: (torch.cat([x, x[:, :kv] * 2, x[:, kv : 2 * kv]], -1), None),
+        rotary_emb=lambda positions, q, k: (q, k),
+        attn=lambda q, k, v: torch.tanh(q),
+        o_proj=lambda x: (x * 0.5, None),
+    )
+    mlp = layer.mlp
+    mlp.gate = lambda h: (h[:, :NUM_EXPERTS].float(), None)
+    mlp.router = SimpleNamespace(
+        select_experts=lambda hidden_states, router_logits, topk_indices_dtype: (
+            lambda w, i: (w, i.to(topk_indices_dtype))
+        )(*torch.topk(router_logits.softmax(-1), TOP_K))
+    )
+    fake = SimpleNamespace(
+        layer_idx=layer.mlp.experts.layer_idx,
+        attn_graphs=(graphs, graphs),
+        self_attn=attn,
+        input_layernorm=RMSNorm(HIDDEN, eps=EPS),
+        post_attention_layernorm=layer.post_attention_layernorm,
+        mlp=mlp,
+    )
+    cls = adapter.AFDDeepseekV2DecoderLayer
+    fake._graphed_pre_attention = cls._graphed_pre_attention.__get__(fake)
+    fake._graphed_post_attention = cls._graphed_post_attention.__get__(fake)
+    return fake
+
+
+@pytest.mark.parametrize("stages", [1, 2])
+def test_graphed_layer_records_the_eager_h_prime(cpu_config, context, stages):
+    """AFD_ATTN_GRAPH_DELTA: the graphed layer records, for every stage and
+    every routed layer (the first, which starts the delta states, included),
+    the h' the eager post-attention norm records, not the one its capture
+    left."""
+    model, _ = _model("attention", {"mode": "delta_fp32"})
+    routed = [model.layers[idx] for idx in MOE_LAYERS]
+    graphs = _ReplayGraphs([layer.post_attention_layernorm for layer in routed])
+    gen = torch.Generator().manual_seed(11)
+    positions = torch.arange(TOKENS)
+    for step in range(2):
+        for stage in range(stages):
+            context.forward.ubatch_idx = stage
+            context.afd.stage_idx = stage
+            hidden = torch.randn(TOKENS, HIDDEN, generator=gen).bfloat16()
+            residual = torch.randn(TOKENS, HIDDEN, generator=gen).bfloat16()
+            for layer in routed:
+                fake = _graphed_layer(layer, graphs)
+                proxy = layer.mlp.experts
+                # Eager: the layer's pieces with the norm's own record.
+                q, k, v, res = fake._graphed_pre_attention(hidden, residual, positions)
+                eager = fake._graphed_post_attention(fake.self_attn.attn(q, k, v), res)
+                eager_h = proxy.h_prime.pop(stage)
+                assert torch.equal(eager_h, eager[1])
+                # Graphed: the replay leaves no record; the layer records h'.
+                seen: list[torch.Tensor] = []
+
+                def record_h_prime(h, w, i, p=proxy, s=stage, out=seen):
+                    out.append(p.h_prime.pop(s))
+                    return h
+
+                layer.mlp.forward_routed = record_h_prime
+                hidden, residual = adapter.AFDDeepseekV2DecoderLayer.forward(
+                    fake, positions, hidden, residual
+                )
+                del layer.mlp.forward_routed
+                assert len(seen) == 1
+                assert torch.equal(seen[0], eager_h), (step, stage, fake.layer_idx)
+                assert stage not in proxy.h_prime
+
+
 @pytest.mark.parametrize("stages", [1, 2])
 @pytest.mark.parametrize(
     "num_ffn,mode,first,revisit",
@@ -886,7 +986,8 @@ def _host_connector(nixl_routed, *, role_rank: int, max_tokens: int):
         None,
     )
     conn._peer_agents, conn._peer_regions = {}, {}
-    conn._delta_level = {}
+    conn._delta_level, conn._agreed = {}, {}
+    conn._switch_settings = None
     conn.combine = adapter.CombineConfig()
     return conn
 
@@ -982,11 +1083,14 @@ def test_nixl_dispatch_notification_carries_the_byte_count():
     conn._peer_agents = {1: "attn-0", 2: "attn-1"}
     # Delta dispatch: row count and byte count of the stage's rows.
     conn.agent.inbox = {"attn-0": [b"d7:3:5248"], "attn-1": [b"c7:1", b"d7:0:0"]}
-    assert conn._wait_counts(b"d7:", [1, 2]) == {1: (3, 5248, None), 2: (0, 0, None)}
+    assert conn._wait_counts(b"d7:", [1, 2]) == {
+        1: (3, 5248, None, None),
+        2: (0, 0, None, None),
+    }
     conn.agent.inbox = {"attn-0": [b"d8:5"], "attn-1": [b"d8:2"]}
     assert conn._wait_counts(b"d8:", [1, 2]) == {
-        1: (5, None, None),
-        2: (2, None, None),
+        1: (5, None, None, None),
+        2: (2, None, None, None),
     }
 
 
@@ -1070,6 +1174,9 @@ def test_nixl_combine_bytes_reach_every_attention_rank(
     )
 
     class _Event:
+        def __init__(self, enable_timing=False):
+            pass
+
         def record(self, stream=None):
             pass
 
