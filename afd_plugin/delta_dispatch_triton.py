@@ -1081,6 +1081,73 @@ def encode_rows(
         last.index_fill_(0, flat, layer_pos)
 
 
+@triton.jit
+def _gather_routing_kernel(
+    perm,
+    ids,
+    ids_stride,
+    weights,
+    weights_stride,
+    ids_out,
+    ids_out_stride,
+    weights_out,
+    weights_out_stride,
+    top_k,
+    block_k: tl.constexpr,
+):
+    """Row ``r``: the routing of token ``perm[r]``, copied as 32-bit words."""
+    r = tl.program_id(0)
+    token = tl.load(perm + r)
+    k = tl.arange(0, block_k)
+    keep = k < top_k
+    tl.store(
+        ids_out + r * ids_out_stride + k,
+        tl.load(ids + token * ids_stride + k, mask=keep),
+        mask=keep,
+    )
+    tl.store(
+        weights_out + r * weights_out_stride + k,
+        tl.load(weights + token * weights_stride + k, mask=keep),
+        mask=keep,
+    )
+
+
+def gather_routing(
+    perm: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    ids_out: torch.Tensor,
+    weights_out: torch.Tensor,
+) -> None:
+    """One kernel for ``index_select`` of both routing columns (see
+    ``afd_plugin.delta_dispatch.gather_routing``). The outputs may be pinned
+    host memory: the kernel writes them through its device mapping."""
+    rows = int(perm.shape[0])
+    if not rows:
+        return
+    top_k = ids.shape[1]
+    for t in (ids, weights, ids_out, weights_out):
+        if t.dim() != 2 or t.shape[1] != top_k or t.stride(1) != 1:
+            raise ValueError("routing columns must be [rows, top_k], row-contiguous")
+        if t.element_size() != 4:
+            raise ValueError("routing columns must hold 32-bit values")
+    if ids_out.shape[0] < rows or weights_out.shape[0] < rows:
+        raise ValueError(f"{rows} rows do not fit the routing outputs")
+    _gather_routing_kernel[(rows,)](
+        perm,
+        ids.view(torch.int32),
+        ids.stride(0),
+        weights.view(torch.int32),
+        weights.stride(0),
+        ids_out.view(torch.int32),
+        ids_out.stride(0),
+        weights_out.view(torch.int32),
+        weights_out.stride(0),
+        top_k,
+        block_k=triton.next_power_of_2(top_k),
+    )
+
+
 def decode_rows(
     cfg: DeltaDispatchConfig,
     data: torch.Tensor,

@@ -209,6 +209,7 @@ def _runner_for_metadata(
     runner._afd_suppress_metadata_send = False
     runner._afd_transaction_counter = 0
     runner.prof = _StepProfiler()
+    runner._cpu_pin = None
     runner.cudagraph_manager = SimpleNamespace(run_fullgraph=lambda _desc: None)
     return runner
 
@@ -1511,6 +1512,7 @@ def test_v1_execute_does_not_install_v2_provider(monkeypatch):
     monkeypatch.setattr(native_v1.GPUModelRunner, "execute_model", native_execute)
     runner = object.__new__(AFDAttentionModelRunner)
     runner.prof = _StepProfiler()
+    runner._cpu_pin = None
 
     result = AFDAttentionModelRunner.execute_model(runner, None)
 
@@ -1529,6 +1531,7 @@ def test_v2_shutdown_runs_all_cleanup_layers_when_each_layer_fails(
     events: list[str] = []
     runner = object.__new__(AFDAttentionModelRunnerV2)
     runner.prof = _StepProfiler()
+    runner._cpu_pin = None
     runner._afd_pending_metadata = object()
     runner.connector = _RecordingConnector(events)
 
